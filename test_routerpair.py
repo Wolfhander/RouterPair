@@ -6,6 +6,13 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_xkeen(self):
+        tags=[{'tag_name':t} for t in ('Configs','2.2','2.10','2x99','3.0-beta')]
+        with patch.object(rp,'github',return_value=tags+[{'tag_name':'4.0','prerelease':True}]):
+            self.assertEqual(rp.xkeen_release(),'2.10')
+        self.assertIn('→  2.2',rp.xkeen_label('xkeen - 2.0','2.2'))
+        self.assertIn('актуально',rp.xkeen_label('xkeen - 2.2-1','2.2'))
+        self.assertEqual(rp.xkeen_label('xkeen-ui - 2.2','2.2'),'не определена')
     def test_torrent(self):
         src = b'  - AND,((SRC-IP-CIDR,192.0.2.1/32),(SRC-PORT,1234)),DIRECT\n'*2
         tail = b'  - DOMAIN,example.org,DIRECT\n  - MATCH,PROXY\n'
