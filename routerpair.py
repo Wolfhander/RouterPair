@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.2.0"
+VERSION="3.3.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -653,8 +653,75 @@ def compare_rows(rows,names):
         values[name]=str(value)+('  ·  '+str(detail) if detail and detail!='—' else '')
     return [(key if not n else f'{key} ({n+1})',*(v.get(name,'—') for name in names)) for (key,n),v in data.items()]
 
+import socket, socketserver, select, ssl, ctypes
+
+class PanelHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.connection.settimeout(8)
+        try:
+            request=self.rfile.readline(2049).split()
+            if len(request)!=3 or request[0]!=b'CONNECT' or request[1].lower()!=self.server.authority:
+                self.wfile.write(b'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+                return
+            for _ in range(60):
+                if self.rfile.readline(4097)==b'\r\n':break
+            else:return
+            with socket.create_connection(self.server.target,timeout=8) as remote:
+                self.wfile.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+                self.server.connected.set()
+                while True:
+                    readable,_,_=select.select([remote,self.connection],[],[],180)
+                    if not readable:return
+                    for src in readable:
+                        data=src.recv(65536)
+                        if not data:return
+                        (remote if src is self.connection else self.connection).sendall(data)
+        except OSError:return
+
+def panel_server(name,ip):
+    server=socketserver.ThreadingTCPServer(('127.0.0.1',0),PanelHandler)
+    server.authority=(name+':443').encode('ascii')
+    server.target=(ip,443)
+    server.connected=threading.Event()
+    server.daemon_threads=True
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    return server
+
+def open_wg():
+    r=cfg[1]
+    u=urllib.parse.urlsplit(r['panel'])
+    name=u.hostname or ''
+    check(u.scheme=='https' and u.port in (None,443) and u.username is None and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}\.netcraze\.pro',name),'Укажи HTTPS-адрес панели второго роутера в домене netcraze.pro.')
+    ip=str(ipaddress.IPv4Address(r['host']))
+    check(any(ipaddress.ip_address(ip) in ipaddress.ip_network(n) for n in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')),'Для туннеля нужен внутренний IP.')
+    edge=next((Path(os.environ[k])/'Microsoft/Edge/Application/msedge.exe' for k in ('ProgramFiles(x86)','ProgramFiles') if k in os.environ and (Path(os.environ[k])/'Microsoft/Edge/Application/msedge.exe').is_file()),None)
+    check(edge,'Не найден Microsoft Edge.')
+    try:
+        ctx=ssl.create_default_context()
+        with socket.create_connection((ip,443),timeout=7) as sock:
+            with ctx.wrap_socket(sock,server_hostname=name) as tls:
+                tls.sendall(('GET / HTTP/1.1\r\nHost: '+name+'\r\nConnection: close\r\n\r\n').encode())
+                with tls.makefile('rb') as reply:
+                    check(reply.readline(512).split()[1:2] in ([b'200'],[b'302'],[b'301']),'Панель не ответила ожидаемым кодом.')
+    except OSError:raise Stop('Не подтверждено HTTPS-соединение. Проверь туннель и сертификат.')
+    key=(name,ip)
+    if key not in PANELS:PANELS[key]=panel_server(name,ip)
+    server=PANELS[key]
+    server.connected.clear()
+    profile=ROOT/('WG-'+h(server.authority+ip.encode())[:16]+'-'+str(os.getpid()))
+    sp.Popen([str(edge),'--user-data-dir='+str(profile),'--no-first-run','--no-default-browser-check','--inprivate','--proxy-server=http://127.0.0.1:'+str(server.server_address[1]),'--app=https://'+name+'/'])
+    check(server.connected.wait(15),'Edge не подтвердил соединение через туннель. Закрой окно панели и проверь профиль Edge.')
+    return 'HTTPS через '+ip+' • Оставь RouterPair открытым до завершения работы с панелью.'
+
+PANELS={}
+def set_icon(w):
+    ico=Path(__file__).with_name('RouterPair.ico')
+    if ico.is_file():w.iconbitmap(default=str(ico))
+
+
 class App:
     def __init__(self,w):
+        set_icon(w)
         self.w=w;self.busy=False;self.q=queue.Queue();self.rows=None;self.page=0
         self.last={};self.nextcheck=time.monotonic()+900
         self.monitor=tk.BooleanVar(value=(ROOT/'notify.json').read_bytes()==b'true' if (ROOT/'notify.json').exists() else True)
@@ -752,6 +819,8 @@ class App:
             a=row(p)
             for title,key in [('Роутер','panel'),('XKeen UI','ui')]:
                 button(a,title,lambda x=r[key]:self.open(x),key=='ui').pack(side='left',expand=True,fill='x',padx=2)
+            if i==1:
+                button(a,'WG • HTTPS',lambda:self.go(open_wg),mini=True).pack(side='left',expand=True,fill='x',padx=2)
         strip=frame(self.body,PALE,padx=16,pady=12);strip.pack(fill='x',pady=14)
         a,b=[r[0] for r in self.rows] if self.rows else ('—','—')
         state='Прошивки не проверены' if any(v in ('—','нет данных') for v in (a,b)) else 'Версии прошивок совпадают' if a==b else 'Версии прошивок различаются'
@@ -969,6 +1038,7 @@ class App:
     def refresh(self):
         self.show(0);self.go(check_versions)
 if __name__=='__main__':
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('RouterPair.Desktop')
     root=tk.Tk()
     if '--selftest' in sys.argv:
         root.withdraw()

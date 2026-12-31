@@ -56,3 +56,39 @@ class Checks(unittest.TestCase):
             self.assertFalse(alarms)
             self.assertTrue(any(x[-1]=='Код 0' for x in rows))
             self.assertEqual(chain,'PROXY → X')
+
+class PanelTests(__import__('unittest').TestCase):
+    def test_icon_sizes(self):
+        import struct, pathlib
+        raw=pathlib.Path(__file__).with_name('RouterPair.ico').read_bytes()
+        self.assertEqual(struct.unpack_from('<HHH',raw),(0,1,10))
+        for i,size in enumerate((16,20,24,32,40,48,64,96,128,256)):
+            length,start=struct.unpack_from('<II',raw,14+i*16)
+            self.assertEqual(struct.unpack_from('>II',raw,start+16),(size,size))
+            self.assertLessEqual(start+length,len(raw))
+
+    def test_panel(self):
+        import socket, routerpair as rp
+        server=rp.panel_server('test.netcraze.pro','127.0.0.1')
+        try:
+            with socket.socket() as dest:
+                dest.bind(('127.0.0.1',0))
+                dest.listen()
+                dest.settimeout(3)
+                server.target=dest.getsockname()
+                for host in ('other.netcraze.pro:443','test.netcraze.pro:80','test.netcraze.pro:443'):
+                    with socket.create_connection(server.server_address,3) as c:
+                        c.sendall(('CONNECT '+host+' HTTP/1.1\r\n\r\n').encode())
+                        if host!='test.netcraze.pro:443':
+                            self.assertIn(b'403',c.recv(512))
+                            continue
+                        self.assertIn(b'200',c.recv(512))
+                        with dest.accept()[0] as upstream:
+                            upstream.settimeout(3)
+                            c.sendall(b'hello')
+                            self.assertEqual(upstream.recv(5),b'hello')
+                            upstream.sendall(b'world')
+                            self.assertEqual(c.recv(5),b'world')
+        finally:
+            server.shutdown()
+            server.server_close()
