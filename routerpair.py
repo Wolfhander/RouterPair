@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.3.0"
+VERSION="3.3.1"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -207,14 +207,30 @@ def release(repo):
 def digests():
     try:return {a.get('digest'):r['tag_name'] for r in github('zxc-rv/XKeen-UI','?per_page=30') for a in r['assets'] if a.get('digest')}
     except Exception:return {}
+def xkeen_release():
+    try:
+        tags=[r.get('tag_name','').lstrip('v') for r in github('jameszeroX/XKeen','?per_page=30')
+              if not r.get('draft') and not r.get('prerelease')]
+        return max((t for t in tags if re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?',t)),
+                   key=lambda t:tuple(map(int,t.split('.'))),default='?')
+    except Exception:return '?'
+def xkeen_label(raw,latest):
+    m=re.search(r'(?m)^xkeen\s+-\s+v?([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:-\d+)?\s*$',raw)
+    if not m:return 'не определена'
+    a=m[1]
+    if latest=='?':return a+'  ·  релиз неизвестен'
+    def parts(t):return (tuple(map(int,t.split('.')))+(0,))[:3]
+    if parts(a)==parts(latest):return a+'  •  актуально'
+    return a+('  →  ' if parts(a)<parts(latest) else '  ·  релиз ')+latest
 def actual(remote):
     try:
         m=module(remote)
-        raw=ssh(m,"p=$(pidof xkeen-ui | awk '{print $1}'); if test -n \"$p\"; then sha256sum /proc/$p/exe | cut -d ' ' -f1; else echo off; fi",timeout=18).strip().decode()
-    except Exception:return ('offline','?')
+        raw=ssh(m,"p=$(pidof xkeen-ui | awk '{print $1}'); if test -n \"$p\"; then sha256sum /proc/$p/exe | cut -d ' ' -f1; else echo off; fi; opkg list-installed xkeen 2>/dev/null || true",timeout=18).strip().decode()
+    except Exception:return ('offline','?','')
     try:v=m['api']('/version')['version']
     except Exception:v='?'
-    return raw,v
+    sha,_,pkg=raw.partition('\n')
+    return sha,v,pkg
 def label(a,b):
     if a=='?' or b=='?':return a+'  ·  релиз '+b
     def ver(t):
@@ -229,16 +245,17 @@ def check_versions():
         stats=[pool.submit(device,i) for i in [False,True]]
         u=pool.submit(release,'zxc-rv/XKeen-UI')
         v=pool.submit(release,'MetaCubeX/mihomo')
+        xk=pool.submit(xkeen_release)
         table=pool.submit(digests)
         data=[pool.submit(actual,r) for r in (False,True)]
         rows=[]
         for i,item in enumerate(data):
             system=fw.result()[i]
             extra=stats[i].result()
-            sha,core=item.result()
-            if sha=='offline':rows.append((system,'Нет ответа SSH','Не проверено',extra));continue
+            sha,core,pkg=item.result()
+            if sha=='offline':rows.append((system,'Нет ответа SSH','Не проверено',extra,'Не проверено'));continue
             ui=table.result().get('sha256:'+sha,'не определена' if sha!='off' else 'остановлена')
-            rows.append((system,label(ui,u.result()),label(core,v.result()),extra))
+            rows.append((system,label(ui,u.result()),label(core,v.result()),extra,xkeen_label(pkg,xk.result())))
         return rows
 import winreg
 class Direct(urllib.request.HTTPRedirectHandler):
@@ -806,15 +823,15 @@ class App:
             yield i,card
     def dashboard(self):
         for i,p in self.columns():
-            r=cfg[i];v=self.rows[i] if self.rows else ['—']*4
+            r=cfg[i];v=self.rows[i] if self.rows else ['—']*5
             top=row(p);text(top,['01    ОСНОВНОЙ','02    ВЕДОМЫЙ'][i],9,TEAL,True).pack(side='left')
             live=self.rows and v[1]!='Нет ответа SSH'
             text(top,('●  SSH' if live else '○  Нет связи' if self.rows else '○  Ожидание'),9,TEAL if live else MUTE,True).pack(side='right')
             text(p,r['model'] or 'Не настроен',19,INK,True).pack(anchor='w',pady=(12,0))
             text(p,r['host'] or 'Открой подключения',10,MUTE).pack(anchor='w',pady=(0,14))
-            for key,val in zip(['Прошивка','XKeen UI','Mihomo','qBittorrent'],[*v[:3],r['torrent']]):
+            for key,val in zip(['Прошивка','XKeen','XKeen UI','Mihomo','qBittorrent'],[v[0],v[4],*v[1:3],r['torrent']]):
                 frame(p,'#e9eff3',height=1).pack(fill='x')
-                a=row(p);text(a,key,10,MUTE).pack(side='left',pady=7);text(a,val,9,INK,True).pack(side='right')
+                a=row(p);text(a,key,10,MUTE).pack(side='left',pady=3);text(a,val,9,INK,True).pack(side='right')
             text(p,v[3],9,MUTE,justify='left',height=2).pack(anchor='w',pady=10)
             a=row(p)
             for title,key in [('Роутер','panel'),('XKeen UI','ui')]:
@@ -918,7 +935,7 @@ class App:
         self.populate([(k,a.replace('  ·  ','\n',1),b.replace('  ·  ','\n',1)) for k,a,b in self.full])
     def updates(self):
         self.action('RouterPair  '+VERSION,'Стабильный выпуск из GitHub. Загрузка после подтверждения с проверкой SHA-256.','Проверить версию',lambda:self.go(update_info),True)
-        self.action('XKeen UI и Mihomo','Проверка покажет версии на вкладке «Обзор». Установка через панель каждого устройства.','Проверить',self.refresh)
+        self.action('XKeen, XKeen UI и Mihomo','Проверка покажет версии на вкладке «Обзор». Установка через панель каждого устройства.','Проверить',self.refresh)
         for i,r in enumerate(cfg):
             self.action(r['model'] or ['Основной','Ведомый'][i],'Управление прошивкой на сайте роутера.','Прошивка',lambda u=r['panel']:self.open(u.rstrip('/')+'/ci/firmware'))
         button(self.body,'Установка и ярлыки',self.install_dialog).pack(anchor='w',pady=3)
