@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.0.0"
+VERSION="3.1.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -166,7 +166,7 @@ echo PAIR_LOADED
     verify(m,sel)
     check(read(m)==new and time.monotonic()-started<120,'Время или содержимое не совпали')
     ssh(m,'test -f '+d+'/undo && touch '+d+'/commit')
-    print('COMMIT',m['HOST'].split()[0],flush=True)
+    record('Конфигурация проверена и применена')
 import tkinter as tk
 from tkinter import ttk,messagebox
 import queue,threading,webbrowser,urllib.request,xml.etree.ElementTree as ET
@@ -243,7 +243,7 @@ def check_versions():
 import winreg
 class Direct(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args):return None
-def firmware():
+def firmware(session=False):
     out=['нет данных']*2
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,'Environment') as k:
@@ -267,12 +267,14 @@ def firmware():
             data=rpc('tools/call',dict(name=name,arguments=args),i)
             return data.get('structuredContent') or json.loads(data['content'][0]['text'])
         devices=call('list_devices',{'short':True},2)['devices']
+        if session:return call,devices
         for j,model in enumerate([r['model'] for r in cfg]):
             matches=[d for d in devices if d['hw_id']==model]
             if len(matches)==1:
                 v=call('get_device_info',{'cid':matches[0]['cid']},3+j)['body']['version']
                 if re.fullmatch('[a-zA-Z0-9._+-]{1,48}',v):out[j]=v
-    except Exception:pass
+    except Exception:
+        if session:raise Stop('Облако недоступно. Проверь токен Netcraze в разделе Подключения.')
     return out
 
 UPHASH='25032cf46f13ea96e5fc3b3c06eeb79970049dc35fe624b3bcea6304bb57ab11'
@@ -281,7 +283,7 @@ def device(remote):
         m=module(remote)
         raw=ssh(m,r"""
 df -k /opt | tail -1 | awk '{print $4}'
-if pidof crond >/dev/null && crontab -l 2>/dev/null | grep -Eq '^15 4,16 \* \* \* /opt/bin/abvpn-update([[:space:]]|$)'; then echo on; else echo unknown; fi
+if pidof crond >/dev/null && crontab -l 2>/dev/null | grep -Eq '^15 4,16 \* \* \* /opt/(bin/abvpn-update|etc/abvpn/run-logged.sh)([[:space:]]|$)'; then echo on; else echo unknown; fi
 if test -s providers/abvpn.yaml; then date -r providers/abvpn.yaml '+%d.%m %H:%M' 2>/dev/null || echo '-'; else echo '-'; fi
 """,timeout=15).decode().splitlines()
         return 'Свободно  %.0f МБ   •   ABVPN  %s\nРасписание  %s'%(int(raw[0])/1024,raw[2],'04:15 и 16:15' if raw[1]=='on' else 'не подтверждено')
@@ -362,7 +364,8 @@ test "$(sha256sum "$link" | cut -d ' ' -f1)" = HASHCODE || exit 58
 b=$(mktemp -d /opt/etc/.rp-backup.XXXXXX)
 crontab -l > "$b/before" 2>"$b/error" || { grep -Eiq 'no crontab|no such file' "$b/error" || exit 59; }
 job='15 4,16 * * * /opt/bin/abvpn-update'
-if grep -qE 'abvpn-update|abvpn/update.sh' "$b/before"; then
+if grep -Fq '/opt/etc/abvpn/run-logged.sh' "$b/before"; then job='15 4,16 * * * /opt/etc/abvpn/run-logged.sh'; fi
+if grep -qE 'abvpn-update|abvpn/update.sh|abvpn/run-logged.sh'  "$b/before"; then
  grep -Fxq "$job" "$b/before" || exit 60
 else
  cat "$b/before" > "$b/after"
@@ -448,20 +451,172 @@ def logo(p):
         c.create_oval(x-10,y-10,x+10,y+10,outline='#54e2bd' if x==15 else WHITE,width=3)
     c.create_line(12,28,32,10,fill='#54e2bd',width=3)
     return c
+
+EVENTS=ROOT/'events.log'
+def record(msg):
+    try:
+        lines=EVENTS.read_text('utf8').splitlines()[-399:] if EVENTS.exists() else []
+        msg=re.sub(r'\S*(?:@|://|[A-Za-z0-9_=-]{32,})\S*','[скрыто]',msg)
+        lines.append(time.strftime('%Y-%m-%d %H:%M:%S')+'  '+msg.replace('\n',' ')[:200])
+        atomic(EVENTS,('\n'.join(lines)+'\n').encode())
+    except OSError:pass
+
+def cloud_view(page):
+    call,devices=firmware(True)
+    rows=[]
+    for j,c in enumerate(cfg):
+        matches=[d for d in devices if d.get('hw_id')==c['model']]
+        if len(matches)!=1:
+            rows.append((c['model'],'Нет однозначного совпадения','—','—'));continue
+        d=matches[0]
+        if page==6:
+            clients=call('list_connected_devices',dict(network_uid=d['network_uid'],short=True,refresh=True),10+j)['connected_devices']
+            for v in sorted(clients,key=lambda v:not v.get('is_online')):
+                rows.append((c['model'],v.get('name') or v.get('hostname') or 'Без имени',v.get('mac','—'),'В сети' if v.get('is_online') else 'Нет связи'))
+        else:
+            def show(cmd,i):
+                return call('cli_show',dict(cid=d['cid'],command='show '+cmd),20+10*j+i)['router_response']['parse']
+            s=show('system',0)
+            a=show('interface WifiMaster0',1);b=show('interface WifiMaster1',2)
+            wan=call('get_router_state',dict(cid=d['cid'],sections=['internet']),25+j*10)['sections']['internet']['summary']['wan']
+            disks=show('media',3)['media']
+            parts=[q for dev in disks.values() if dev.get('bus')=='usb' for q in dev.get('partition',{}).values() if q.get('fstype')=='ext4']
+            mins=int(s['uptime'])//60
+            for key,val,unit in [('Процессор',str(s['cpuload'])+'%','Загрузка'),('Оперативная память',' / '.join(str(round(int(x)/1024)) for x in s['memory'].split('/')),'МБ, занято / всего'),('Непрерывная работа',f'{mins//1440} д. {mins//60%24} ч. {mins%60} мин.',''),('WAN',', '.join(w['link'] for w in wan),'Статус линии'),('USB • ext4',', '.join(q['state'] for q in parts) or 'Нет раздела','Накопитель')]:
+                rows.append((c['model'],key,val,unit))
+            for band,r in [('2,4 ГГц',a),('5 ГГц',b)]:
+                rows.append((c['model'],'Радио '+band,'Канал '+str(r.get('channel','—'))+' / '+str(r.get('bandwidth','—'))+' МГц',str(r.get('temperature','—'))+' °C'))
+    return rows
+
+def route_chain(ps):
+    name='PROXY';seen=[]
+    while name and name not in seen and len(seen)<12:
+        seen.append(name)
+        if not ps.get(name,{}).get('now'):break
+        name=ps[name]['now']
+    return ' → '.join(seen)
+def proxy_rows(i,group,probe=False):
+    m=module(i)
+    ps=proxies(m)
+    if probe:
+        m['api']('/providers/proxies/ABVPN-source/healthcheck')
+        ps=proxies(m)
+    groups=sorted(k for k,v in ps.items() if v.get('all') and k!='GLOBAL')
+    if group not in groups:group='PROXY'
+    g=ps[group];items=[]
+    for name in g['all']:
+        v=ps.get(name,{})
+        ms=(v.get('history') or [{}])[-1].get('delay')
+        items.append(('●' if name==g.get('now') else '',name,'Нет связи' if v.get('alive') is False else 'Доступен' if v.get('alive') else '—',str(ms)+' мс' if ms else '—'))
+    return dict(rows=items,groups=groups,group=group,manual=g.get('type')=='Selector',note=route_chain(ps))
+def select_proxy(i,g,target):
+    m=module(i);v=proxies(m)[g]
+    check(v.get('type')=='Selector' and target in v['all'],'Доступен только ручной выбор')
+    old=v['now']
+    if old!=target:
+        save(['KN','NC'][i],read(m),selectors(proxies(m)))
+        try:
+            choose(m,{g:target})
+            check(proxies(m)[g]['now']==target,'Смена не подтверждена')
+        except Exception:
+            choose(m,{g:old});raise
+        record(cfg[i]['model']+' • Изменён выбор в группе '+g)
+    return proxy_rows(i,g)
+def history_files(i):
+    path=ROOT/['KN','NC'][i]
+    return sorted([f for f in path.glob('*.tar') if re.fullmatch(r'\d{8}-\d{6}-\d{6}-[a-f0-9]{64}\.tar',f.name) and not f.is_symlink()],reverse=True)
+def unpack(f):
+    check(f.stat().st_size<=6*1024*1024,'Архив слишком большой')
+    with tarfile.open(f,'r:') as t:
+        check(all(a.isfile() and a.name in (Y,P,'selectors.json') and a.size<5*1024*1024 for a in t),'Проверь архив')
+        blobs=[t.extractfile(n).read() if n in t.getnames() else b'' for n in (Y,P,'selectors.json')]
+    check(h(b'\0'.join(blobs))==f.stem.split('-')[-1],'Не совпала контрольная сумма копии')
+    return tuple(blobs[:2]),json.loads(blobs[2])
+def restore(i,f,write):
+    check(f in history_files(i),'Выбери копию этого устройства')
+    archived,sel=unpack(f)
+    with (ROOT/'lock').open('a+b') as lock:
+        msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        m=module(i);current=read(m);before=selectors(proxies(m))
+        diff=[name for name,a,b in zip(['YAML','файл подписки','выбор групп'],[*archived,sel],[*current,before]) if a!=b]
+        if not write:return 'Различия — '+', '.join(diff) if diff else 'Копия совпадает с текущими настройками.'
+        check(b'external-controller: 127.0.0.1:9090' in archived[0],'Проверь API в архиве')
+        if archived[0]==current[0] and sel==before:return 'YAML и выбор групп уже совпадают.'
+        save(['KN','NC'][i],current,before)
+        stage(m,current,(archived[0],current[1]),sel,before)
+        record(cfg[i]['model']+' • Восстановлены YAML и выбор групп')
+        return 'Восстановление проверено. Текущая подписка сохранена.'
+def report(i):
+    name=cfg[i]['model'];rows=[];warnings=[];chain=''
+    try:
+        m=module(i)
+        raw=ssh(m,r"""
+df -k /opt | tail -1 | awk '{print $4}'
+if pidof crond >/dev/null; then echo on; else echo off; fi
+if crontab -l 2>/dev/null | grep -Eq '^15 4,16 \* \* \* /opt/(bin/abvpn-update|etc/abvpn/run-logged.sh)'; then echo on; else echo off; fi
+if dmesg >/dev/null 2>&1; then dmesg | grep -Eic 'USB disconnect|I/O error|EXT4-fs error|reset .*USB device' || true; else echo '?'; fi
+date +%s
+stat -c %Y providers/abvpn.yaml 2>/dev/null || date -r providers/abvpn.yaml +%s 2>/dev/null || echo 0
+if test -f /opt/etc/abvpn/run-history.log; then tail -8 /opt/etc/abvpn/run-history.log; fi
+""",timeout=15).decode().splitlines()
+        free=int(raw[0])//1024
+        if free<70:warnings.append('Мало места на /opt')
+        rows.append((name,'Свободно /opt',str(free)+' МБ','Проверить место' if free<70 else 'Доступен'))
+        rows.append((name,'События USB / I/O',raw[3],'Проверить журнал' if raw[3]!='0' else 'В буфере ошибок нет'))
+        if raw[3].isdigit() and int(raw[3]):warnings.append('События USB или I/O в журнале')
+        cron=raw[1:3]==['on','on']
+        rows.append((name,'ABVPN • cron','Работает' if cron else 'Проверить','04:15 и 16:15' if cron else 'Проверь расписание'))
+        if not cron:warnings.append('Расписание не подтверждено')
+        if raw[5].isdigit() and int(raw[5]):
+            age=(int(raw[4])-int(raw[5]))//60
+            rows.append((name,'Файл ABVPN',datetime.datetime.fromtimestamp(int(raw[5])).strftime('%d.%m %H:%M'),'Старше 13 ч' if age>780 else 'Время изменения'))
+            if age>780:warnings.append('Файл ABVPN старше 13 часов')
+        latest=None
+        for line in raw[6:]:
+            if re.fullmatch(r'\d{10} END \d+',line):
+                ts,_,code=line.split()
+                rows.append((name,'Запуск ABVPN',datetime.datetime.fromtimestamp(int(ts)).strftime('%d.%m %H:%M'),'Код '+code))
+                latest=code
+        if latest is not None and latest!='0':warnings.append('Последнее обновление ABVPN завершилось ошибкой')
+        check(m['api']('/version').get('version'),'Нет ответа ядра')
+    except Exception:
+        warnings.append('Проверь SSH, USB и Mihomo')
+        rows.append((name,'Entware','Нет данных','Проверь VPN и ключи'))
+        return rows,warnings,chain
+    try:
+        ps=proxies(m);chain=route_chain(ps)
+        rows.append((name,'Маршрут PROXY',chain.split(' → ')[-1],ps['PROXY'].get('now','—')))
+        delay=m['api']('/proxies/PROXY/delay?timeout=8000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204')['delay']
+        check(delay>0,'Нет ответа')
+        rows.append((name,'Тест PROXY',str(delay)+' мс','Есть ответ'))
+    except Exception:
+        warnings.append('Тест PROXY не прошёл');rows.append((name,'Тест PROXY','Ошибка','Проверь доступность узлов'))
+    return rows,warnings,chain
+def diagnose():
+    with ThreadPoolExecutor(2) as pool:
+        return dict(checks=list(pool.map(report,[0,1])))
+
+
 class App:
     def __init__(self,w):
         self.w=w;self.busy=False;self.q=queue.Queue();self.rows=None;self.page=0
+        self.last={};self.nextcheck=time.monotonic()+900
+        self.monitor=tk.BooleanVar(value=(ROOT/'notify.json').read_bytes()==b'true' if (ROOT/'notify.json').exists() else True)
+        w.after(10000,self.watch)
         w.tk.call('tk','scaling',min(1.42,w.tk.call('tk','scaling')))
         w.title('RouterPair  ·  '+VERSION);w.configure(bg=BG)
         w.geometry('1080x708');w.minsize(940,660)
         rail=frame(w,NAV,width=206);rail.pack(side='left',fill='y');rail.pack_propagate(False)
-        brand=row(rail);brand.pack_configure(padx=13,pady=(26,42))
+        brand=row(rail);brand.pack_configure(padx=13,pady=(20,22))
         logo(brand).pack(side='left');text(brand,'RouterPair',15,WHITE,True).pack(side='left')
         text(rail,'УПРАВЛЕНИЕ',8,'#94aec1',True).pack(anchor='w',padx=24,pady=8)
         self.nav=[]
-        for i,label in enumerate(['Обзор','Синхронизация','Подключения','Обновления']):
-            b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=11,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground=WHITE,cursor='hand2')
-            b.pack(fill='x',padx=12,pady=3);self.nav.append(b)
+        labels=['Обзор','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал']
+        self.nav=[None]*len(labels)
+        for i in [0,4,5,6,1,7,8,9,2,3]:
+            label=labels[i]
+            b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=7,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground=WHITE,cursor='hand2')
+            b.pack(fill='x',padx=12,pady=3);self.nav[i]=b
         text(rail,'RouterPair   /   '+VERSION,9,'#a5bac8').pack(side='bottom',pady=24)
         self.msg=text(w,'',10,MUTE,wraplength=730,justify='left',height=3);self.msg.pack(side='bottom',fill='x',padx=30,pady=6)
         self.body=frame(w,BG);self.body.pack(fill='both',expand=True,padx=28,pady=(20,0))
@@ -473,6 +628,9 @@ class App:
         else:self.w.destroy()
     def go(self,fn):
         if self.busy:return
+        for attr in ('which','group'):
+            c=getattr(self,attr,None)
+            if c is not None and c.winfo_exists():c.configure(state='disabled')
         self.busy=True;self.msg.config(text='Выполняется проверка…',fg=TEAL)
         def run():
             try:self.q.put((True,fn()))
@@ -482,7 +640,15 @@ class App:
         self.w.after(120,self.tick)
         if self.q.empty():return
         ok,v=self.q.get();self.busy=False
-        if isinstance(v,list):
+        for attr in ('which','group'):
+            c=getattr(self,attr,None)
+            if c is not None and c.winfo_exists():c.configure(state='readonly')
+        if not ok:record('Не выполнено • '+str(v)[:90])
+        if ok and isinstance(v,str) and self.page in (1,7):record(v)
+        if self.page==7 and ok:self.list_files()
+        if isinstance(v,dict) and ('rows' in v or 'checks' in v):
+            v=self.handle_result(v)
+        elif isinstance(v,list):
             self.rows=v;self.show(self.page)
             v='Данные проверены в '+datetime.datetime.now().strftime('%H:%M')+'   ·   Фоновой синхронизации нет'
         elif isinstance(v,dict):
@@ -502,10 +668,10 @@ class App:
         for n,b in enumerate(self.nav):b.config(bg='#22485a' if n==i else NAV,fg='#63e4c1' if n==i else '#d3e2ef')
         for c in self.body.winfo_children():c.destroy()
         head=row(self.body)
-        text(head,['Мои роутеры','Синхронизация','Подключения','Обновления'][i],21,INK,True).pack(side='left')
+        text(head,['Мои роутеры','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал'][i],21,INK,True).pack(side='left')
         if i==0:button(head,'Обновить данные',lambda:self.go(check_versions),True).pack(side='right')
-        text(self.body,['Состояние устройств и быстрый доступ к панелям','Основной  →  Ведомый     /     Только по команде','Данные хранятся на этом ПК. Подсказки доступны по кнопке «?»','Версии программы и компонентов роутеров'][i],10,MUTE).pack(anchor='w',pady=(4,20))
-        [self.dashboard,self.sync,self.settings,self.updates][i]()
+        text(self.body,['Состояние устройств и быстрый доступ к панелям','Основной  →  Ведомый     /     Только по команде','Данные хранятся на этом ПК. Подсказки доступны по кнопке «?»','Версии программы и компонентов роутеров','Показания Netcraze Cloud. Температура относится к радиомодулям.','Статус по данным Mihomo. Ручной выбор доступен в группах Selector.','Клиенты двух сетей по данным Netcraze Cloud','Только локальные копии RouterPair. При восстановлении подписка не меняется.','Контроль SSH, USB и прокси, пока программа открыта.','Последние 400 событий программы на этом ПК'][i],10,MUTE).pack(anchor='w',pady=(4,20))
+        [self.dashboard,self.sync,self.settings,self.updates,lambda:self.cloud_page(4),self.proxy_page,lambda:self.cloud_page(6),self.backup_page,self.diagnostics,self.log_page][i]()
     def columns(self):
         g=frame(self.body,BG);g.pack(fill='x')
         for i in [0,1]:
@@ -592,6 +758,116 @@ class App:
         for i,r in enumerate(cfg):
             self.action(r['model'] or ['Основной','Ведомый'][i],'Управление прошивкой на сайте роутера.','Прошивка',lambda u=r['panel']:self.open(u.rstrip('/')+'/ci/firmware'))
         button(self.body,'Все выпуски на GitHub ↗',lambda:self.open('https://github.com/'+REPO+'/releases')).pack(anchor='w')
+
+    def table(self,labels,widths):
+        box=frame(self.body);box.pack(fill='both',expand=True,pady=10)
+        style=ttk.Style(self.w);style.theme_use('clam')
+        style.configure('Treeview',background=WHITE,foreground=INK,rowheight=32,borderwidth=0,font=('Segoe UI',10))
+        style.configure('Treeview.Heading',background='#dce8f0',foreground=INK,font=('Segoe UI',9,'bold'),padding=7)
+        style.map('Treeview',background=[('selected',TEAL)],foreground=[('selected',WHITE)])
+        self.grid=ttk.Treeview(box,columns=list(range(len(labels))),show='headings',selectmode='browse',height=9)
+        for j,(title,width) in enumerate(zip(labels,widths)):
+            self.grid.heading(j,text=title,anchor='w');self.grid.column(j,width=width,minwidth=30,anchor='w')
+        scroll=ttk.Scrollbar(box,orient='vertical',command=self.grid.yview);scroll.pack(side='right',fill='y')
+        self.grid.configure(yscrollcommand=scroll.set);self.grid.pack(fill='both',expand=True)
+        self.grid.tag_configure('alt',background='#f4f8fa')
+    def populate(self,rows):
+        self.grid.delete(*self.grid.get_children())
+        for j,v in enumerate(rows):self.grid.insert('','end',iid=str(j),values=v,tags=('alt',) if j%2 else ())
+    def select_device(self,bar,refresh):
+        self.which=ttk.Combobox(bar,state='readonly',width=19,values=['Основной','Ведомый'])
+        self.which.current(0);self.which.pack(side='left',ipady=4,padx=(0,8))
+        self.which.bind('<<ComboboxSelected>>',lambda e:refresh())
+    def cloud_page(self,i):
+        button(row(self.body),'Получить данные',lambda:self.go(lambda:dict(rows=cloud_view(i))),True).pack(side='left')
+        self.table(['Роутер','Параметр','Значение','Детали'] if i==4 else ['Роутер','Клиент','MAC','Состояние'],[110,210,210,170])
+        self.go(lambda:dict(rows=cloud_view(i)))
+    def proxy_page(self):
+        bar=row(self.body)
+        self.select_device(bar,lambda:self.proxy_query(reset=True))
+        self.group=ttk.Combobox(bar,width=25,state='readonly',values=['PROXY']);self.group.current(0)
+        self.group.pack(side='left',ipady=4);self.group.bind('<<ComboboxSelected>>',lambda e:self.proxy_query())
+        button(bar,'Проверить ABVPN',lambda:self.proxy_query(True)).pack(side='left',padx=8)
+        button(bar,'Выбрать',self.pick_proxy,True).pack(side='right')
+        self.table(['Выбор','Узел или группа','Состояние','Последний тест'],[68,325,145,135])
+        self.proxy_query()
+    def proxy_query(self,probe=False,reset=False):
+        if self.busy:return
+        i=self.which.current();g='PROXY' if reset else self.group.get()
+        self.bound=None;self.populate([])
+        self.go(lambda:proxy_rows(i,g,probe))
+    def pick_proxy(self):
+        if not self.grid.selection() or self.busy:return
+        i=self.which.current();g=self.group.get()
+        if self.bound!=(i,g) or not self.manual:
+            messagebox.showinfo('Прокси','Выбери группу типа Selector. Для автоматических групп выбор делает Mihomo.');return
+        target=self.targets[int(self.grid.selection()[0])]
+        self.confirm(lambda:select_proxy(i,g,target),cfg[i]['model']+' • '+g+'\nВыбрать '+target+'? Открытые соединения могут прерваться.')
+    def backup_page(self):
+        bar=row(self.body);self.select_device(bar,self.list_files)
+        button(bar,'Снять обе копии',lambda:self.go(backup_pair)).pack(side='left')
+        button(bar,'Сравнить',lambda:self.backup_action(False)).pack(side='left',padx=6)
+        button(bar,'Восстановить YAML',lambda:self.backup_action(True),True).pack(side='right')
+        self.table(['Дата и время','Размер','SHA-256 набора'],[200,140,345]);self.list_files()
+    def list_files(self):
+        self.files=history_files(self.which.current())
+        self.populate([(datetime.datetime.strptime(f.name[:15],'%Y%m%d-%H%M%S').strftime('%d.%m.%Y %H:%M:%S'),str(f.stat().st_size//1024)+' КБ',f.stem.split('-')[-1][:32]) for f in self.files])
+    def backup_action(self,write):
+        if not self.grid.selection():return
+        i=self.which.current();f=self.files[int(self.grid.selection()[0])]
+        fn=lambda:restore(i,f,write)
+        if write:self.confirm(fn,'Восстановить YAML и группы на '+cfg[i]['model']+' из '+f.name[:15]+'? Файл подписки сохранится. Возможен обрыв соединений.')
+        else:self.go(fn)
+    def diagnostics(self):
+        bar=row(self.body)
+        button(bar,'Проверить оба',lambda:self.go(diagnose),True).pack(side='left')
+        tk.Checkbutton(bar,variable=self.monitor,text='Уведомлять каждые 15 мин при изменениях',bg=BG,activebackground=BG,fg=INK,font=('Segoe UI',10),command=self.toggle).pack(side='left',padx=12)
+        self.table(['Модель','Проверка','Результат','Пояснение'],[105,165,185,235])
+        self.go(diagnose)
+    def toggle(self):
+        atomic(ROOT/'notify.json',json.dumps(self.monitor.get()).encode())
+        self.nextcheck=time.monotonic()+900
+        self.msg.config(text='Наблюдение работает, пока открыто приложение.' if self.monitor.get() else 'Наблюдение выключено.')
+    def watch(self):
+        self.w.after(10000,self.watch)
+        if self.monitor.get() and not self.busy and time.monotonic()>=self.nextcheck and PROFILE.exists():
+            self.nextcheck=time.monotonic()+900;self.go(diagnose)
+    def log_page(self):
+        button(row(self.body),'Перечитать',self.load_log).pack(side='left')
+        self.table(['Локальное время','Событие'],[185,510]);self.load_log()
+    def load_log(self):
+        self.populate([(s[:19],s[21:]) for s in reversed(EVENTS.read_text('utf8').splitlines())] if EVENTS.exists() else [])
+    def handle_result(self,v):
+        if 'checks' in v:
+            notices=[];results=[]
+            for j,(rows,warnings,chain) in enumerate(v['checks']):
+                results+=rows
+                for item in rows:
+                    if item[1] in ('Запуск ABVPN','Файл ABVPN'):
+                        summary=' • '.join(item)
+                        if not EVENTS.exists() or summary not in EVENTS.read_text('utf8'):record(summary)
+                prev=self.last.get(j)
+                if prev!=(warnings,chain):
+                    title=cfg[j]['model']+' • '
+                    if prev and chain and prev[1]!=chain:record(title+'Маршрут изменился • '+chain)
+                    if warnings:notices.append(title+', '.join(warnings))
+                    elif prev and prev[0]:notices.append(title+'Работа восстановлена')
+                    if not warnings and not prev:record(title+'Диагностика пройдена')
+                    self.last[j]=(warnings,chain)
+            for msg in notices:record(msg)
+            if self.page==8:self.populate(results)
+            if self.page==9:self.load_log()
+            if self.monitor.get() and notices:
+                self.w.bell();messagebox.showwarning('RouterPair', '\n'.join(notices))
+            return 'Диагностика • '+time.strftime('%H:%M')+' · предупреждений '+str(sum(len(x[1]) for x in v['checks']))
+        if 'groups' in v:
+            self.group.configure(values=v['groups']);self.group.set(v['group'])
+            self.bound=(self.which.current(),v['group']);self.manual=v['manual']
+            self.targets=[r[1] for r in v['rows']]
+        self.populate(v['rows'])
+        return v.get('note','Строк получено • '+str(len(v['rows'])))
+
+
     def refresh(self):
         self.show(0);self.go(check_versions)
 if __name__=='__main__':
@@ -600,7 +876,8 @@ if __name__=='__main__':
         root.withdraw()
         PROFILE=ROOT/'no-profile-test'
         app=App(root)
-        for page in [0,1,2,3]:app.show(page);root.update_idletasks()
+        app.go=lambda fn:None
+        for page in range(10):app.show(page);root.update_idletasks()
         root.destroy()
     else:
         App(root);root.mainloop()
