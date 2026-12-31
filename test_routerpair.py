@@ -6,6 +6,10 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_recent_checks(self):
+        self.assertEqual(rp.recent_checks({}),'—')
+        self.assertEqual(rp.recent_checks({'history':[{'delay':n} for n in [0,0,45,0,21]]}),'2/5')
+        self.assertEqual(rp.recent_checks({'history':[{'delay':0}]+[{'delay':12}]*10}),'10/10')
     def test_xkeen(self):
         tags=[{'tag_name':t} for t in ('Configs','2.2','2.10','2x99','3.0-beta')]
         with patch.object(rp,'github',return_value=tags+[{'tag_name':'4.0','prerelease':True}]):
@@ -61,7 +65,7 @@ class Checks(unittest.TestCase):
         with patch.object(rp,'module',return_value={'api':api}),patch.object(rp,'ssh',return_value=b'200000\non\non\n0\n1700000100\n1700000000\n1700000000 END 0\n'):
             rows,alarms,chain=rp.report(0)
             self.assertFalse(alarms)
-            self.assertTrue(any(x[-1]=='Код 0' for x in rows))
+            self.assertTrue(any(x[1]=='Запуск ABVPN №1' and x[-1]=='Успешно' for x in rows))
             self.assertEqual(chain,'PROXY → X')
 
 class PanelTests(__import__('unittest').TestCase):
