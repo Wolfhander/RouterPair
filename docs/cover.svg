@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 248">
+<rect width="1100" height="248" rx="22" fill="#102436"/>
+<g fill="none" stroke-width="8"><circle cx="92" cy="135" r="31" stroke="#52e1bd"/><circle cx="135" cy="97" r="31" stroke="#eef8ff"/><path d="M88 139L139 93" stroke="#52e1bd"/></g>
+<g font-family="Segoe UI,Arial,sans-serif"><text x="202" y="128" fill="white" font-size="68" font-weight="700">RouterPair</text><text x="207" y="171" fill="#b5cfde" font-size="21">Управление Mihomo для Windows</text></g>
+<path d="M740 122H960" fill="none" stroke="#4aa397" stroke-width="3" stroke-dasharray="6 8"/>
+<g fill="#203f54" stroke="#83e9cd" stroke-width="3"><rect x="650" y="82" width="121" height="80" rx="15"/><rect x="914" y="82" width="121" height="80" rx="15"/></g>
+<g fill="#83e9cd"><circle cx="677" cy="122" r="6"/><circle cx="697" cy="122" r="6"/><circle cx="717" cy="122" r="6"/><circle cx="940" cy="122" r="6"/><circle cx="960" cy="122" r="6"/><circle cx="980" cy="122" r="6"/></g></svg>
