@@ -1,0 +1,11 @@
+*
+!/.gitignore
+!/README.md
+!/routerpair.py
+!/test_routerpair.py
+!/docs/
+!/docs/cover.svg
+!/.github/
+!/.github/workflows/
+!/.github/workflows/release.yml
+
