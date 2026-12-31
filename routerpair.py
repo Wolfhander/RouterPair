@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.3.1"
+VERSION="3.4.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -519,6 +519,11 @@ def route_chain(ps):
         if not ps.get(name,{}).get('now'):break
         name=ps[name]['now']
     return ' → '.join(seen)
+def recent_checks(v):
+    results=[h['delay'] for h in (v.get('history') or [])[-10:]
+             if isinstance(h,dict) and type(h.get('delay')) is int and h['delay']>=0]
+    return (str(sum(ms>0 for ms in results))+'/'+str(len(results))) if results else '—'
+
 def proxy_rows(i,group,probe=False):
     m=module(i)
     ps=proxies(m)
@@ -531,7 +536,7 @@ def proxy_rows(i,group,probe=False):
     for name in g['all']:
         v=ps.get(name,{})
         ms=(v.get('history') or [{}])[-1].get('delay')
-        items.append(('●' if name==g.get('now') else '',name,'Нет связи' if v.get('alive') is False else 'Доступен' if v.get('alive') else '—',str(ms)+' мс' if ms else '—'))
+        items.append(('●' if name==g.get('now') else '',name,'Нет связи' if v.get('alive') is False else 'Доступен' if v.get('alive') else '—',str(ms)+' мс' if ms else '—',recent_checks(v)))
     return dict(rows=items,groups=groups,group=group,manual=g.get('type')=='Selector',note=route_chain(ps))
 def select_proxy(i,g,target):
     m=module(i);v=proxies(m)[g]
@@ -581,13 +586,14 @@ if crontab -l 2>/dev/null | grep -Eq '^15 4,16 \* \* \* /opt/(bin/abvpn-update|e
 if dmesg >/dev/null 2>&1; then dmesg | grep -Eic 'USB disconnect|I/O error|EXT4-fs error|reset .*USB device' || true; else echo '?'; fi
 date +%s
 stat -c %Y providers/abvpn.yaml 2>/dev/null || date -r providers/abvpn.yaml +%s 2>/dev/null || echo 0
-if test -f /opt/etc/abvpn/run-history.log; then tail -8 /opt/etc/abvpn/run-history.log; fi
+if test -f /opt/etc/abvpn/run-history.log; then tail -24 /opt/etc/abvpn/run-history.log; fi
 """,timeout=15).decode().splitlines()
         free=int(raw[0])//1024
         if free<70:warnings.append('Мало места на /opt')
         rows.append((name,'Свободно /opt',str(free)+' МБ','Проверить место' if free<70 else 'Доступен'))
         rows.append((name,'События USB / I/O',raw[3],'Проверить журнал' if raw[3]!='0' else 'В буфере ошибок нет'))
-        if raw[3].isdigit() and int(raw[3]):warnings.append('События USB или I/O в журнале')
+        if raw[3].isdigit() and int(raw[3]):warnings.append('События USB или I/O в журнале • '+raw[3])
+        elif not raw[3].isdigit():warnings.append('Журнал USB недоступен')
         cron=raw[1:3]==['on','on']
         rows.append((name,'ABVPN • cron','Работает' if cron else 'Проверить','04:15 и 16:15' if cron else 'Проверь расписание'))
         if not cron:warnings.append('Расписание не подтверждено')
@@ -596,11 +602,15 @@ if test -f /opt/etc/abvpn/run-history.log; then tail -8 /opt/etc/abvpn/run-histo
             rows.append((name,'Файл ABVPN',datetime.datetime.fromtimestamp(int(raw[5])).strftime('%d.%m %H:%M'),'Старше 13 ч' if age>780 else 'Время изменения'))
             if age>780:warnings.append('Файл ABVPN старше 13 часов')
         latest=None
+        attempts=[]
         for line in raw[6:]:
             if re.fullmatch(r'\d{10} END \d+',line):
                 ts,_,code=line.split()
-                rows.append((name,'Запуск ABVPN',datetime.datetime.fromtimestamp(int(ts)).strftime('%d.%m %H:%M'),'Код '+code))
+                attempts.append((datetime.datetime.fromtimestamp(int(ts)).strftime('%d.%m %H:%M'),'Успешно' if code=='0' else 'Ошибка '+code))
                 latest=code
+        for index,(stamp,outcome) in enumerate(reversed(attempts[-6:]),1):
+            rows.append((name,'Запуск ABVPN №'+str(index),stamp,outcome))
+        if not attempts:rows.append((name,'Запуск ABVPN №1','Нет записей','Ожидается запуск'))
         if latest is not None and latest!='0':warnings.append('Последнее обновление ABVPN завершилось ошибкой')
         check(m['api']('/version').get('version'),'Нет ответа ядра')
     except Exception:
@@ -972,7 +982,8 @@ class App:
         self.group.pack(side='left',ipady=4);self.group.bind('<<ComboboxSelected>>',lambda e:self.proxy_query())
         button(bar,'Проверить ABVPN',lambda:self.proxy_query(True)).pack(side='left',padx=8)
         button(bar,'Выбрать',self.pick_proxy,True).pack(side='right')
-        self.table(['Выбор','Узел или группа','Состояние','Последний тест'],[68,325,145,135])
+        text(self.body,'Успешно / всего за последние 10 проверок Mihomo. Прочерк означает отсутствие данных.',9,MUTE).pack(anchor='w',pady=(8,0))
+        self.table(['Выбор','Узел или группа','Состояние','Задержка','Успешно / всего'],[60,260,110,95,130])
         self.proxy_query()
     def proxy_query(self,probe=False,reset=False):
         if self.busy:return
@@ -1026,8 +1037,8 @@ class App:
             for j,(rows,warnings,chain) in enumerate(v['checks']):
                 results+=rows
                 for item in rows:
-                    if item[1] in ('Запуск ABVPN','Файл ABVPN'):
-                        summary=' • '.join(item)
+                    if item[1]=='Файл ABVPN' or (item[1].startswith('Запуск ABVPN №') and item[2]!='Нет записей'):
+                        summary=' • '.join((item[0],item[1].split(' №')[0],*item[2:]))
                         if not EVENTS.exists() or summary not in EVENTS.read_text('utf8'):record(summary)
                 prev=self.last.get(j)
                 if prev!=(warnings,chain):
