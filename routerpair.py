@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.1.0"
+VERSION="3.2.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -481,6 +481,13 @@ def cloud_view(page):
             wan=call('get_router_state',dict(cid=d['cid'],sections=['internet']),25+j*10)['sections']['internet']['summary']['wan']
             disks=show('media',3)['media']
             parts=[q for dev in disks.values() if dev.get('bus')=='usb' for q in dev.get('partition',{}).values() if q.get('fstype')=='ext4']
+            try:
+                stations=show('associations',4).get('station',{})
+                stations=list(stations.values()) if isinstance(stations,dict) else stations
+                for band,prefix in [('2,4 ГГц','WifiMaster0/'),('5 ГГц','WifiMaster1/')]:
+                    signals=[int(x['rssi']) for x in stations if x.get('ap','').startswith(prefix) and x.get('rssi') is not None]
+                    rows.append((c['model'],'Клиенты '+band,str(len(signals))+' с замером RSSI',('Мин. '+str(min(signals))+' дБм') if signals else 'Нет замеров'))
+            except Exception:rows.append((c['model'],'Клиенты Wi-Fi','Нет данных',''))
             mins=int(s['uptime'])//60
             for key,val,unit in [('Процессор',str(s['cpuload'])+'%','Загрузка'),('Оперативная память',' / '.join(str(round(int(x)/1024)) for x in s['memory'].split('/')),'МБ, занято / всего'),('Непрерывная работа',f'{mins//1440} д. {mins//60%24} ч. {mins%60} мин.',''),('WAN',', '.join(w['link'] for w in wan),'Статус линии'),('USB • ext4',', '.join(q['state'] for q in parts) or 'Нет раздела','Накопитель')]:
                 rows.append((c['model'],key,val,unit))
@@ -597,6 +604,55 @@ def diagnose():
         return dict(checks=list(pool.map(report,[0,1])))
 
 
+INSTALL=ROOT/'installation.json'
+def shortcuts(target,choices,old):
+    # Windows resolves redirected Desktop and Programs folders for this account.
+    script="""
+$ErrorActionPreference='Stop'
+$ws=New-Object -ComObject WScript.Shell
+foreach ($folder in 'Desktop','Programs'){
+ $dir=$ws.SpecialFolders.Item($folder)
+ if (!$dir){throw 'Folder unavailable'}
+ $link=Join-Path $dir 'RouterPair.lnk'
+ $want=[Environment]::GetEnvironmentVariable('RP_'+$folder)
+ if ($want -eq 'skip'){continue}
+ $l=$ws.CreateShortcut($link)
+ if ((Test-Path -LiteralPath $link) -and ($l.TargetPath -ne $env:RP_OLD) -and ($l.TargetPath -ne $env:RP_EXE)){throw 'Shortcut already exists'}
+ if ($want -eq 'yes'){
+  $l.TargetPath=$env:RP_EXE
+  $l.WorkingDirectory=Split-Path $env:RP_EXE
+  $l.IconLocation=$env:RP_EXE+',0'
+  $l.Description='RouterPair'
+  $l.Save()
+ } elseif (Test-Path -LiteralPath $link){Remove-Item -LiteralPath $link}
+}
+"""
+    env=dict(os.environ,RP_EXE=str(target),RP_OLD=old.get('exe',''))
+    for k in ('Desktop','Programs'):
+        env['RP_'+k]='yes' if choices[k] else ('no' if old.get(k) else 'skip')
+    sp.run([str(Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'),'-NoProfile','-NonInteractive','-Command',script],env=env,check=True,creationflags=sp.CREATE_NO_WINDOW,timeout=25,capture_output=True)
+
+def install_local(choices):
+    src=Path(sys.executable)
+    dst=ROOT/'app'/VERSION/'RouterPair.exe'
+    old=json.loads(INSTALL.read_text('utf8')) if INSTALL.exists() else {}
+    if src.resolve()!=dst.resolve():
+        data=src.read_bytes()
+        if not dst.exists() or dst.read_bytes()!=data:atomic(dst,data)
+        check(dst.read_bytes()==data,'Ошибка проверки копии')
+    shortcuts(dst,choices,old)
+    atomic(INSTALL,json.dumps(dict(choices,exe=str(dst))).encode())
+    return dst
+
+def compare_rows(rows,names):
+    data={};counts={}
+    for name,key,value,detail in rows:
+        n=counts.get((name,key),0)
+        counts[name,key]=n+1
+        values=data.setdefault((key,n),{})
+        values[name]=str(value)+('  ·  '+str(detail) if detail and detail!='—' else '')
+    return [(key if not n else f'{key} ({n+1})',*(v.get(name,'—') for name in names)) for (key,n),v in data.items()]
+
 class App:
     def __init__(self,w):
         self.w=w;self.busy=False;self.q=queue.Queue();self.rows=None;self.page=0
@@ -623,6 +679,8 @@ class App:
         w.protocol('WM_DELETE_WINDOW',self.close)
         self.show(0 if PROFILE.exists() else 2);w.after(120,self.tick)
         if PROFILE.exists():self.go(check_versions)
+        if getattr(sys,'frozen',False) and '--selftest' not in sys.argv and not (ROOT/('asked-'+VERSION)).exists():
+            w.after(450,self.install_dialog)
     def close(self):
         if self.busy:messagebox.showinfo('RouterPair','Дождись завершения текущей операции.')
         else:self.w.destroy()
@@ -752,11 +810,49 @@ class App:
         self.action('Перенос настроек','Правила и порядок из основного YAML заменят настройки ведомого. IP торрента и файл поставщика останутся местными.','Сохранить на ведомом',lambda:self.confirm(lambda:mirror(False),'Сохранить копии и применить конфигурацию на ведомом? Возможен перерыв связи.'),True)
         self.action('Резервные копии','Архивы содержат данные подписки. Храни их в защищённом месте.','Создать копии',lambda:self.go(backup_pair))
         self.action('Обновление ABVPN','Для совместимого скрипта на основном роутере. Запускается на ведомом в 04:15 и 16:15.','Настроить',lambda:self.confirm(deploy,'Скопировать файлы подписки и скрипт из /opt/etc/abvpn на ведомый, выполнить его от root и добавить расписание?'))
+    def install_dialog(self):
+        if not getattr(sys,'frozen',False):
+            messagebox.showinfo('RouterPair','Запусти RouterPair.exe для установки.');return
+        dialog=tk.Toplevel(self.w);dialog.title('Установка RouterPair');dialog.resizable(False,False)
+        dialog.transient(self.w);dialog.configure(bg=WHITE);dialog.grab_set()
+        old=json.loads(INSTALL.read_text('utf8')) if INSTALL.exists() else {}
+        box=frame(dialog,WHITE);box.pack(padx=26,pady=22)
+        text(box,'RouterPair  '+VERSION,18,INK,True).pack(anchor='w')
+        text(box,'Установить для текущего пользователя',11,INK).pack(anchor='w',pady=8)
+        text(box,str(ROOT/'app'/VERSION),9,MUTE).pack(anchor='w',pady=(0,12))
+        opts={}
+        for k,label in [('Desktop','Ярлык на рабочем столе'),('Programs','Ярлык в меню «Пуск»')]:
+            opts[k]=tk.BooleanVar(value=old.get(k,True))
+            tk.Checkbutton(box,text=label,variable=opts[k],bg=WHITE,fg=INK,font=('Segoe UI',11)).pack(anchor='w')
+        def finish(install):
+            if install:
+                try:dst=install_local({k:v.get() for k,v in opts.items()})
+                except Exception:
+                    messagebox.showerror('Установка','Проверь доступ к папкам и наличие чужого ярлыка RouterPair. Повторить можно в разделе «Обновления».',parent=dialog);return
+                messagebox.showinfo('Готово','Приложение установлено. Для следующего запуска используй ярлык или файл '+str(dst),parent=dialog)
+            atomic(ROOT/('asked-'+VERSION),b'1');dialog.destroy()
+        bar=row(box)
+        button(bar,'Установить',lambda:finish(True),True).pack(side='left',pady=10)
+        button(bar,'Без установки',lambda:finish(False)).pack(side='left',padx=8)
+    def comparison(self):
+        self.names=[c['model'] or ('Основной','Второй')[j] for j,c in enumerate(cfg)]
+        self.table(['Показатель',self.names[0]+'   /   Основной',self.names[1]+'   /   Второй'],[165,250,250])
+        ttk.Style(self.w).configure('Treeview',rowheight=48)
+        self.grid.bind('<Double-1>',self.detail)
+    def detail(self,event):
+        item=self.grid.identify_row(event.y)
+        if item:
+            k,a,b=self.full[int(item)]
+            messagebox.showinfo(k,self.names[0]+'\n'+a+'\n\n'+self.names[1]+'\n'+b)
+    def display_pair(self,rows):
+        self.full=compare_rows(rows,self.names)
+        self.populate([(k,a.replace('  ·  ','\n',1),b.replace('  ·  ','\n',1)) for k,a,b in self.full])
     def updates(self):
         self.action('RouterPair  '+VERSION,'Стабильный выпуск из GitHub. Загрузка после подтверждения с проверкой SHA-256.','Проверить версию',lambda:self.go(update_info),True)
         self.action('XKeen UI и Mihomo','Проверка покажет версии на вкладке «Обзор». Установка через панель каждого устройства.','Проверить',self.refresh)
         for i,r in enumerate(cfg):
             self.action(r['model'] or ['Основной','Ведомый'][i],'Управление прошивкой на сайте роутера.','Прошивка',lambda u=r['panel']:self.open(u.rstrip('/')+'/ci/firmware'))
+        button(self.body,'Установка и ярлыки',self.install_dialog).pack(anchor='w',pady=3)
         button(self.body,'Все выпуски на GitHub ↗',lambda:self.open('https://github.com/'+REPO+'/releases')).pack(anchor='w')
 
     def table(self,labels,widths):
@@ -780,7 +876,8 @@ class App:
         self.which.bind('<<ComboboxSelected>>',lambda e:refresh())
     def cloud_page(self,i):
         button(row(self.body),'Получить данные',lambda:self.go(lambda:dict(rows=cloud_view(i))),True).pack(side='left')
-        self.table(['Роутер','Параметр','Значение','Детали'] if i==4 else ['Роутер','Клиент','MAC','Состояние'],[110,210,210,170])
+        if i==4:self.comparison()
+        else:self.table(['Роутер','Клиент','MAC','Состояние'],[110,210,210,170])
         self.go(lambda:dict(rows=cloud_view(i)))
     def proxy_page(self):
         bar=row(self.body)
@@ -822,7 +919,7 @@ class App:
         bar=row(self.body)
         button(bar,'Проверить оба',lambda:self.go(diagnose),True).pack(side='left')
         tk.Checkbutton(bar,variable=self.monitor,text='Уведомлять каждые 15 мин при изменениях',bg=BG,activebackground=BG,fg=INK,font=('Segoe UI',10),command=self.toggle).pack(side='left',padx=12)
-        self.table(['Модель','Проверка','Результат','Пояснение'],[105,165,185,235])
+        self.comparison()
         self.go(diagnose)
     def toggle(self):
         atomic(ROOT/'notify.json',json.dumps(self.monitor.get()).encode())
@@ -855,7 +952,7 @@ class App:
                     if not warnings and not prev:record(title+'Диагностика пройдена')
                     self.last[j]=(warnings,chain)
             for msg in notices:record(msg)
-            if self.page==8:self.populate(results)
+            if self.page==8:self.display_pair(results)
             if self.page==9:self.load_log()
             if self.monitor.get() and notices:
                 self.w.bell();messagebox.showwarning('RouterPair', '\n'.join(notices))
@@ -864,7 +961,8 @@ class App:
             self.group.configure(values=v['groups']);self.group.set(v['group'])
             self.bound=(self.which.current(),v['group']);self.manual=v['manual']
             self.targets=[r[1] for r in v['rows']]
-        self.populate(v['rows'])
+        if self.page==4:self.display_pair(v['rows'])
+        else:self.populate(v['rows'])
         return v.get('note','Строк получено • '+str(len(v['rows'])))
 
 
