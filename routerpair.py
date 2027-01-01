@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.14.0"
+VERSION="3.15.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -64,7 +64,15 @@ def ssh(m,cmd,data=b'',timeout=100):
     m['verify']()
     opts=['BatchMode=yes','HostKeyAlgorithms=ssh-ed25519','GlobalKnownHostsFile=none','UserKnownHostsFile="'+m['HOSTS'].as_posix()+'"','StrictHostKeyChecking=yes','PreferredAuthentications=publickey','IdentitiesOnly=yes','ClearAllForwardings=yes','ForwardAgent=no','ConnectTimeout=8','ServerAliveInterval=8','ServerAliveCountMax=2']
     args=[m['BIN']/'ssh.exe','-F','none','-T','-p',m['port'],*sum((['-o',v] for v in opts),[]),'-i',m['KEY'],'root@'+m['HOST'].split()[0], 'export PATH=/opt/bin:/opt/sbin:/bin:/sbin:/usr/bin:/usr/sbin\nset -eu\numask 077\ncd '+BASE+'\n'+cmd]
-    p=sp.run(args,input=data,capture_output=True,timeout=timeout,creationflags=sp.CREATE_NO_WINDOW)
+    if 'compare_until' in m:
+        step='YAML' if 'cat config.yaml' in cmd else 'Подписка' if 'providers/abvpn.yaml' in cmd else 'Mihomo API'
+        label=m['HOST']+' • '+step
+        timeout=min(timeout,18,m['compare_until']-time.monotonic())
+        check(timeout>0,label+' • истекли 45 с сравнения')
+    try:p=sp.run(args,input=data,capture_output=True,timeout=timeout,creationflags=sp.CREATE_NO_WINDOW)
+    except sp.TimeoutExpired:
+        if 'compare_until' in m:raise Stop(label+' • превышено время ожидания SSH') from None
+        raise Stop(m['HOST']+' • тайм-аут SSH. Проверь состояние перед повтором.') from None
     markers=re.findall(r'(?m)^PAIR_[A-Z_]+$',p.stdout.decode(errors='ignore'))
     errors={51:'Нет необходимой команды Entware',52:'Не запущен crond',53:'Каталог ABVPN является ссылкой',54:'Не совпадает контрольная сумма',55:'Проверь каталог ABVPN',56:'На NC уже есть другие файлы ABVPN',57:'Занят путь abvpn-update',58:'Изменился скрипт NC',59:'Не удалось прочитать crontab',60:'Уже есть другое расписание ABVPN',61:'Проверь файл поставщика',62:'Пробное обновление или проверка прокси не прошли. Запрошен откат списка.',63:'Расписание изменилось',64:'Не удалось записать расписание',65:'Расписание не подтверждено',66:'Проверь запуск crond'}
     check(not p.returncode,'SSH '+m['HOST'].split()[0]+' код '+str(p.returncode)+' '+errors.get(p.returncode,'')+' '+','.join(markers))
@@ -224,6 +232,7 @@ def mirror(preview,revision=None):
         msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
         check(not (ROOT/'pending').exists(),'Проверь предыдущую незавершённую операцию')
         k,n=module(False),module(True)
+        if preview:k['compare_until']=n['compare_until']=time.monotonic()+45
         a,b=read(k),read(n)
         check(a[0].count(b'external-controller: 127.0.0.1:9090')==1,'Требуется локальный контроллер 127.0.0.1:9090')
         x,y=selectors(proxies(k)),selectors(proxies(n))
@@ -593,12 +602,37 @@ def recent_checks(v):
              if isinstance(h,dict) and type(h.get('delay')) is int and h['delay']>=0]
     return (str(sum(ms>0 for ms in results))+'/'+str(len(results))) if results else '—'
 
+def reserve_log(i,ps=None):
+    import sqlite3
+    from contextlib import closing
+    key=h((cfg[i]['model']+'|'+cfg[i]['host']).encode())
+    with closing(sqlite3.connect(ROOT/'availability.db',timeout=3)) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS switches(router TEXT, stamp INTEGER, node TEXT, route INTEGER)')
+        now=int(time.time())
+        db.execute('DELETE FROM switches WHERE stamp<?',(now-30*86400,))
+        name='ABVPN PRO Резервирование'
+        g=(ps or {}).get(name,{})
+        if g.get('type')=='Fallback' and g.get('now') and g['now'] in (g.get('all') or []):
+            cursor='PROXY';seen=set()
+            while cursor and cursor not in seen:
+                seen.add(cursor);cursor=ps.get(cursor,{}).get('now')
+            state=(diff_label(g['now']),int(name in seen))
+            last=db.execute('SELECT node,route FROM switches WHERE router=? ORDER BY rowid DESC LIMIT 1',(key,)).fetchone()
+            if state!=last:db.execute('INSERT INTO switches VALUES(?,?,?,?)',(key,now,*state))
+        return [(datetime.datetime.fromtimestamp(t).strftime('%d.%m %H:%M:%S'),node,'Через резерв' if route else 'Другая группа') for t,node,route in db.execute('SELECT stamp,node,route FROM switches WHERE router=? ORDER BY rowid DESC LIMIT 500',(key,))]
+
+def observe_reserve(i,ps):
+    try:reserve_log(i,ps)
+    except Exception:pass
+
 def proxy_rows(i,group,probe=False):
     m=module(i)
     ps=proxies(m)
     if probe:
         m['api']('/providers/proxies/ABVPN-source/healthcheck')
         ps=proxies(m)
+    observe_reserve(i,ps)
     try:collect(i,m)
     except Exception:pass
     groups=sorted(k for k,v in ps.items() if v.get('all') and k!='GLOBAL')
@@ -632,14 +666,19 @@ def unpack(f):
         blobs=[t.extractfile(n).read() if n in t.getnames() else b'' for n in (Y,P,'selectors.json')]
     check(h(b'\0'.join(blobs))==f.stem.split('-')[-1],'Не совпала контрольная сумма копии')
     return tuple(blobs[:2]),json.loads(blobs[2])
-def restore(i,f,write):
+def restore(i,f,write,revision=None):
     check(f in history_files(i),'Выбери копию этого устройства')
     archived,sel=unpack(f)
     with (ROOT/'lock').open('a+b') as lock:
         msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
         m=module(i);current=read(m);before=selectors(proxies(m))
-        diff=[name for name,a,b in zip(['YAML','файл подписки','выбор групп'],[*archived,sel],[*current,before]) if a!=b]
-        if not write:return 'Различия — '+', '.join(diff) if diff else 'Копия совпадает с текущими настройками.'
+        sig=h(current[0]+json.dumps([before,cfg[i]],sort_keys=True).encode())
+        if not write:
+            rows=pair_details(archived[0],current[0],sel,before)
+            if not rows:return 'YAML и группы совпадают. Файл подписки сохранится.'
+            return dict(revision=sig,rows=rows,archive=(i,f))
+        check(sig==revision,'Состояние изменилось. Повтори сравнение архива.')
+        check(not (ROOT/'pending').exists(),'Проверь незавершённую операцию')
         check(b'external-controller: 127.0.0.1:9090' in archived[0],'Проверь API в архиве')
         if archived[0]==current[0] and sel==before:return 'YAML и выбор групп уже совпадают.'
         save(['KN','NC'][i],current,before)
@@ -965,6 +1004,7 @@ ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $
         if lte:warnings.append('В подписке обнаружены узлы LTE')
     try:
         ps=proxies(m);chain=route_chain(ps)
+        observe_reserve(i,ps)
         if items and 'ABVPN PRO Резервирование' in ps:
             group=ps['ABVPN PRO Резервирование']
             pool=group.get('all') or []
@@ -1947,10 +1987,22 @@ class App:
         self.group.pack(side='left',ipady=4);self.group.bind('<<ComboboxSelected>>',lambda e:self.proxy_query())
         button(bar,'Проверить',lambda:self.proxy_query(True)).pack(side='left',padx=4)
         button(bar,'Состав',self.roster_page).pack(side='left')
+        button(bar,'Резерв',self.reserve_page).pack(side='left',padx=3)
         button(bar,'Выбрать',self.pick_proxy,True).pack(side='right')
         text(self.body,'Успешно / всего за последние 10 проверок Mihomo. Прочерк означает отсутствие данных.',9,MUTE).pack(anchor='w',pady=(8,0))
         self.table(['Выбор','Узел или группа','Состояние','Задержка','Успешно / всего'],[60,260,110,95,130])
         self.proxy_query()
+    def reserve_page(self):
+        if self.busy:return
+        i=self.which.current()
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Прокси',lambda:self.show(5)).pack(side='right')
+        text(bar,cfg[i]['model']+'   •   ABVPN PRO Резервирование',13,INK,True).pack(side='left')
+        text(self.body,'Первое наблюдение и изменения за 30 дней. Между опросами возможны пропуски.',10,MUTE).pack(anchor='w',pady=8)
+        self.table(['Замечено на ПК','Узел группы','Маршрут PROXY'],[165,345,180])
+        try:self.populate(reserve_log(i))
+        except Exception:self.msg.config(text='Журнал недоступен. Повтори после диагностики.')
     def proxy_query(self,probe=False,reset=False):
         if self.busy:return
         i=self.which.current();g='PROXY' if reset else self.group.get()
@@ -1970,8 +2022,7 @@ class App:
         tk.Checkbutton(top,variable=self.copy_enabled,text='Копировать изменения Mihomo при диагностике',bg=BG,fg=INK,command=self.toggle_copy).pack(side='left',padx=8)
         bar=row(self.body);self.select_device(bar,self.list_files)
         button(bar,'Снять обе копии',lambda:self.go(backup_pair)).pack(side='left')
-        button(bar,'Сравнить',lambda:self.backup_action(False)).pack(side='left',padx=6)
-        button(bar,'Восстановить YAML',lambda:self.backup_action(True),True).pack(side='right')
+        button(bar,'Сравнить и восстановить',self.backup_action,True).pack(side='right')
         self.table(['Дата и время','Размер','SHA-256 набора'],[200,140,345]);self.list_files()
     def toggle_copy(self):
         flag=ROOT/'autocopy.off'
@@ -1981,12 +2032,10 @@ class App:
     def list_files(self):
         self.files=history_files(self.which.current())
         self.populate([(datetime.datetime.strptime(f.name[:15],'%Y%m%d-%H%M%S').strftime('%d.%m.%Y %H:%M:%S'),str(f.stat().st_size//1024)+' КБ',f.stem.split('-')[-1][:32]) for f in self.files])
-    def backup_action(self,write):
+    def backup_action(self):
         if not self.grid.selection():return
         i=self.which.current();f=self.files[int(self.grid.selection()[0])]
-        fn=lambda:restore(i,f,write)
-        if write:self.confirm(fn,'Восстановить YAML и группы на '+cfg[i]['model']+' из '+f.name[:15]+'? Файл подписки сохранится. Возможен обрыв соединений.')
-        else:self.go(fn)
+        self.go(lambda:restore(i,f,False))
     def diagnostics(self):
         bar=row(self.body)
         button(bar,'Проверить оба',lambda:self.go(diagnose),True).pack(side='left')
@@ -2028,19 +2077,24 @@ class App:
         self.populate([(s[:19],s[21:]) for s in reversed(EVENTS.read_text('utf8').splitlines())] if EVENTS.exists() else [])
     def diff_window(self,v):
         win=tk.Toplevel(self.w,bg=BG)
-        win.title('RouterPair · Перенос на ведомый')
+        archive=v.get('archive')
+        i,f=archive or (1,None)
+        win.title('RouterPair · Архив '+f.name[:15] if archive else 'RouterPair · Перенос на ведомый')
         win.geometry('920x530')
         win.transient(self.w)
         win.grab_set()
-        text(win,'Изменения на '+cfg[1]['model']+'   •   '+str(len(v['rows'])),15,INK,True).pack(anchor='w',padx=16,pady=10)
+        text(win,'Изменения на '+cfg[i]['model']+'   •   '+str(len(v['rows'])),15,INK,True).pack(anchor='w',padx=16,pady=10)
         text(win,'Слева текущее состояние, справа результат переноса. Двойной щелчок открывает строку полностью.',10,MUTE).pack(anchor='w',padx=16)
         bar=row(win);bar.pack_configure(side='bottom',padx=16,pady=12)
         def apply():
             win.destroy()
+            if archive:
+                self.confirm(lambda:restore(i,f,True,v['revision']),'Восстановить весь YAML и группы на '+cfg[i]['model']+' из '+f.name[:15]+'? Адрес торрента будет взят из архива. Возможен перерыв связи.')
+                return
             self.confirm(lambda:mirror(False,v['revision']),'Сохранить копии и перенести YAML и выбор групп на ведомый? Возможен перерыв связи.')
         button(bar,'Закрыть',win.destroy).pack(side='left')
-        button(bar,'Перенести на ведомый',apply,True).pack(side='right')
-        text(win,'Для закрытых разделов показаны короткие контрольные суммы. Подписки и адреса торрента сохраняются.',9,MUTE).pack(side='bottom',anchor='w',padx=16)
+        button(bar,'Восстановить YAML и группы' if archive else 'Перенести на ведомый',apply,True).pack(side='right')
+        text(win,'Восстановится весь YAML, включая адрес торрента. Файл подписки сохранится.' if archive else 'Для закрытых разделов показаны короткие контрольные суммы. Подписки и адреса торрента сохраняются.',9,MUTE).pack(side='bottom',anchor='w',padx=16)
         box=frame(win);box.pack(fill='both',expand=True,padx=16,pady=12)
         table=ttk.Treeview(box,columns=('key','old','new'),show='headings',selectmode='browse')
         for k,title,width in [('key','Раздел',190),('old','Сейчас',325),('new','После переноса',325)]:
