@@ -69,7 +69,10 @@ def clients(db,section,mesh,stamp):
         ip=str(ipaddress.ip_address(v['ip'])) if v.get('ip') else '—'
         active=v['active']
         prev=old.get(mac)
-        current[mac]=dict(name=name,ip=ip,on=active,seen=stamp if active else (prev or {}).get('seen',0))
+        last=(prev or {}).get('last_ip') or (prev or {}).get('ip')
+        if ip in ('0.0.0.0','—','::'):ip='—'
+        current[mac]=dict(name=name,ip=ip,on=active,seen=stamp if active else (prev or {}).get('seen',0),
+                          last_ip=ip if ip!='—' else last)
         if old and active and (not prev or not prev.get('seen')):
             events.append([stamp,'Новый MAC',name,ip,mac]);alerts.append(name+' • '+mac)
         elif prev and prev['on']!=active:
@@ -125,7 +128,10 @@ def topology(db,call,d,mesh,base):
         data=call('get_router_state',dict(cid=d['cid'],raw=True,sections=['clients']),base)
         for h in data['sections']['clients']['raw']['show']['device-list']['host']:
             v=db['clients'].get(norm(h.get('mac')))
-            if v and h.get('active') and v['on']:v['link']=link_details(h)
+            if v and h.get('active') and v['on']:
+                v['link']=link_details(h)
+                for key in ('rxbytes','txbytes','rssi'):
+                    if type(h.get(key)) in (int,float):v[key]=h[key]
     except Exception:errors.append('порты')
     seen={}
     for j,node in enumerate([d]+members):
@@ -141,7 +147,26 @@ def topology(db,call,d,mesh,base):
         if len(hits)==1:
             j,link=next(iter(hits.items()))
             db['clients'][mac].update(parent=j,link=link)
+    history=db.setdefault('signals',{})
+    stamp=db.get('stamp',0)
+    for mac,v in db['clients'].items():
+        if v['on'] and -130<v.get('rssi',0)<0:
+            samples=history.setdefault(mac,[])
+            if not samples or stamp-samples[-1][0]>=10:samples.append([stamp,v['rssi']])
+    db['signals']={k:[x for x in a if x[0]>=stamp-30*86400][-3000:] for k,a in history.items() if a and a[-1][0]>=stamp-30*86400}
     return errors
+
+def client_count(n):
+    word='клиентов' if 11<=n%100<=14 else {1:'клиент',2:'клиента',3:'клиента',4:'клиента'}.get(n%10,'клиентов')
+    return f'{n} {word} в сети'
+
+def sort_key(item,mode):
+    mac,v=item
+    if mode=='IP':
+        try:return int(ipaddress.ip_address(v['ip'] if v['ip']!='—' else v.get('last_ip')))
+        except ValueError:return 2**129
+    if mode=='Сигнал':return v.get('rssi',1)
+    return v['name'].casefold()
 
 def matches(query,name,ip,mac):
     q=query.strip().casefold()
