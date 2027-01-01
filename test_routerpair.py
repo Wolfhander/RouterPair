@@ -6,6 +6,30 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_tunnel(self):
+        peer=dict(enabled=True,online=True)
+        data=dict(wireguard=dict(status='up',peer=[peer]))
+        peer['last-handshake']=91
+        self.assertFalse(rp.tunnel_state(data)[2])
+        peer['last-handshake']=400
+        self.assertTrue(rp.tunnel_state(data)[2])
+        peer.update(online=False)
+        self.assertEqual(rp.tunnel_state(data)[0],'Нет связи')
+        data['wireguard']['peer']=[peer,peer]
+        with self.assertRaises(rp.Stop):rp.tunnel_state(data)
+    def test_autocopy(self):
+        pair=(b'external-controller: 127.0.0.1:9090',b'provider')
+        state={'PROXY':dict(type='Selector',now='A')}
+        with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'read',return_value=pair) as reader,patch.object(rp,'proxies',return_value=state):
+            self.assertTrue(rp.autosave(0,{}))
+            self.assertFalse(rp.autosave(0,{}))
+            state['PROXY']['now']='B'
+            self.assertTrue(rp.autosave(0,{}))
+            self.assertEqual(len(rp.history_files(0)),2)
+            self.assertEqual(rp.history_files(1),[])
+            reader.side_effect=[pair,(pair[0],b'changed')]
+            with self.assertRaises(rp.Stop):rp.autosave(1,{})
+            self.assertEqual(rp.history_files(1),[])
     def test_roster(self):
         with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'cfg',[dict(model='X',host='a'),dict(model='X',host='b')]):
             self.assertEqual(len(rp.roster(0,[dict(name='A')])),1)
