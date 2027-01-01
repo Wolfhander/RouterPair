@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.6.0"
+VERSION="3.7.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -80,7 +80,10 @@ def save(label,pair,sel):
     sig=h(b'\0'.join(blobs))
     now=datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     files=sorted(folder.glob('20*.tar'))
-    if files and files[-1].name.startswith(now[:8]) and files[-1].stem.endswith(sig):return
+    if files and files[-1].name.startswith(now[:8]) and files[-1].stem.endswith(sig):
+        try:
+            if unpack(files[-1])==(pair,sel):return
+        except (Stop,ValueError,OSError,tarfile.TarError):pass
     f=folder/(now+'-'+sig+'.tar')
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w') as t:
@@ -631,7 +634,9 @@ def recovery_script(path):
     with path.open('rb') as src:sha=hashlib.file_digest(src,'sha256').hexdigest()
     check(path.with_suffix('.sha256').read_text('ascii').split()==[sha,path.name],'Контрольная сумма не совпадает')
     check(re.fullmatch(r'\d{8}-\d{6}\.tar',path.name),'Ожидается архив Entware MCP')
-    names={};size=0
+    names={};size=0;manifest=[]
+    required=set('etc/mihomo/config.yaml etc/mihomo/providers/abvpn.yaml etc/dropbear/dropbear_ed25519_host_key etc/dropbear/authorized_keys etc/abvpn/url etc/abvpn/convert.jq var/spool/cron/crontabs/root'.split())
+    executables=set('bin/busybox sbin/dropbear sbin/mihomo sbin/xkeen sbin/xkeen-ui etc/init.d/rc.unslung etc/init.d/S05crond etc/init.d/S51dropbear etc/init.d/S05xkeen etc/init.d/S99xkeen-ui etc/abvpn/update.sh etc/abvpn/run-logged.sh'.split())
     with tarfile.open(path,'r:') as t:
         for item in t:
             p=P(item.name)
@@ -639,11 +644,19 @@ def recovery_script(path):
                   (item.isdir() or item.isfile() or item.issym()),'Небезопасный путь или тип файла')
             names[p]=item
             size+=item.size
+            if str(p) in required|executables:
+                check(item.isfile() and item.size and item.uid==0,'Проверь файл в архиве • '+str(p))
+                if str(p) in executables:check(item.mode&0o100,'Нет права запуска • '+str(p))
+                if str(p) in ('etc/dropbear/dropbear_ed25519_host_key','etc/dropbear/authorized_keys','etc/abvpn/url'):
+                    check(not item.mode&0o077,'Проверь права • '+str(p))
+                with t.extractfile(item) as f:
+                    manifest.append(hashlib.file_digest(f,'sha256').hexdigest()+'  '+str(p))
     for p in names:
         check(all(parent not in names or names[parent].isdir() for parent in p.parents),'Путь через ссылку')
-    for name in ['etc/mihomo/config.yaml','etc/init.d/rc.unslung','etc/dropbear/dropbear_ed25519_host_key','etc/dropbear/authorized_keys','etc/init.d/S05xkeen','etc/init.d/S99xkeen-ui','etc/abvpn/update.sh','var/spool/cron/crontabs/root']:
+    for name in required|executables:
         obj=names.get(P(name))
         check(obj and obj.isfile() and obj.size,'Неполная копия Entware')
+    check(path.parent.name.lower() in ('kn','nc'),'Выбери папку KN или NC')
     return r'''#!/bin/bash
 set -euo pipefail
 [[ "$EUID" == 0 && $# == 1 && -d "$1" ]] || { echo "sudo bash $0 /mnt/usb"; exit 1; }
@@ -666,11 +679,29 @@ cd -- "$dst"
 [[ "$(findmnt -rn -M "$dst" -o SOURCE)" == "$dev" ]] || exit 10
 files=$(find . -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)
 [[ -z "$files" ]] || { echo 'Not empty'; exit 11; }
+echo "DIGEST  $archive" | sha256sum -c -
 tar --numeric-owner --same-permissions --extract --file="$archive"
 sync
+sha256sum -c - <<'CHECKSUMS'
+MANIFEST
+CHECKSUMS
+for f in EXECUTABLES; do test -x "$f" || exit 12; done
 test -x etc/init.d/rc.unslung && test -s etc/mihomo/config.yaml || exit 12
 echo 'Entware restored. Unmount USB before disconnecting.'
-'''.replace('ARCHIVE',path.name).replace('DIGEST',sha).replace('REQUIRED',str(size+64*1024**2)).replace('ROLE',path.parent.name.upper())
+'''.replace('ARCHIVE',path.name).replace('DIGEST',sha).replace('REQUIRED',str(size+64*1024**2)).replace('ROLE',path.parent.name.upper()).replace('MANIFEST','\n'.join(manifest)).replace('EXECUTABLES',' '.join(sorted(executables)))
+
+def dry_restore():
+    result=[]
+    for role in ('kn','nc'):
+        try:
+            path=max((D/'RouterPair-private'/role).glob('????????-??????.tar'))
+            script=recovery_script(path)
+            count=len(re.findall(r'^[a-f0-9]{64}  ',script,re.M))
+            result.append(f'{role.upper()} • {path.name} • SHA-256 и {count} файлов проверены')
+        except ValueError:result.append(role.upper()+' • нет полного архива MCP')
+        except Stop as e:result.append(role.upper()+' • '+str(e))
+        except Exception:result.append(role.upper()+' • ошибка чтения архива или суммы')
+    return '  •  '.join(result)
 
 def export_recovery(role):
     base=D/'RouterPair-private'/role
@@ -756,8 +787,8 @@ if test -f /opt/etc/abvpn/run-history.log; then tail -24 /opt/etc/abvpn/run-hist
 ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $1=="inet" {split($2,a,"/");print "WG " a[1]}'
 """,timeout=15).decode().splitlines()
         free=int(raw[0])//1024
-        if free<70:warnings.append('Мало места на /opt')
-        rows.append((name,'Свободно /opt',str(free)+' МБ','Проверить место' if free<70 else 'Доступен'))
+        if free<128:warnings.append('Критически мало места на /opt' if free<70 else 'На /opt осталось меньше 128 МБ')
+        rows.append((name,'Свободно /opt',str(free)+' МБ','Проверить место' if free<128 else 'Доступен'))
         rows.append((name,'События USB / I/O',raw[3],'Проверить журнал' if raw[3]!='0' else 'В буфере ошибок нет'))
         if raw[3].isdigit() and int(raw[3]):warnings.append('События USB или I/O в журнале • '+raw[3])
         elif not raw[3].isdigit():warnings.append('Журнал USB недоступен')
@@ -817,9 +848,58 @@ ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $
     except Exception:
         warnings.append('Тест PROXY не прошёл');rows.append((name,'Тест PROXY','Ошибка','Проверь доступность узлов'))
     return rows,warnings,chain
+def autosave(i,m):
+    pair=read(m)
+    sel=selectors(proxies(m))
+    check(sel.get('PROXY') and pair[1] and b'external-controller: 127.0.0.1:9090' in pair[0],'Неполные данные')
+    files=history_files(i)
+    if files:
+        try:
+            if unpack(files[0])==(pair,sel):return False
+        except (Stop,ValueError,OSError,tarfile.TarError):pass
+    check(read(m)==pair and selectors(proxies(m))==sel,'Настройки изменились при чтении')
+    save(('KN','NC')[i],pair,sel)
+    check(unpack(history_files(i)[0])==(pair,sel),'Проверка автокопии')
+    return True
+
+def tunnel_state(data):
+    wg=data['wireguard']
+    peers=wg['peer']
+    if isinstance(peers,dict):peers=list(peers.values()) if 'enabled' not in peers else [peers]
+    enabled=[p for p in peers if p.get('enabled') is True]
+    check(len(enabled)==1,'Проверь выбор пира')
+    peer=enabled[0]
+    age=peer.get('last-handshake')
+    if wg.get('status')!='up' or peer.get('online') is False:return 'Нет связи','Проверь туннель','WireGuard0 • нет связи'
+    check(peer.get('online') is True and type(age)==int and age>=0,'Нет показаний')
+    return ('В сети',f'Обмен ключами • {age} с назад','' if age<=300 else 'WireGuard0 • обмен ключами старше 5 минут')
+
 def diagnose():
     with ThreadPoolExecutor(2) as pool:
-        return dict(checks=list(pool.map(report,[0,1])))
+        checks=list(pool.map(report,[0,1]))
+    try:call,devices=firmware(True)
+    except Exception:devices=[]
+    for i,(rows,warnings,_) in enumerate(checks):
+        name=cfg[i]['model']
+        try:
+            device,=[d for d in devices if d.get('hw_id')==name]
+            response=call('cli_show',dict(cid=device['cid'],command='show interface Wireguard0'),50+i)
+            state,note,alarm=tunnel_state(response['router_response']['parse'])
+            if alarm:warnings.append(alarm)
+        except Exception:state,note='Нет данных','Проверь облако и интерфейс'
+        rows.append((name,'WireGuard0',state,note))
+        if (ROOT/'autocopy.off').exists():continue
+        try:
+            with (ROOT/'lock').open('a+b') as f:
+                msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+                check(not (ROOT/'pending').exists(),'Ожидается завершение')
+                changed=autosave(i,module(i))
+            if changed:record(name+' • Создана автокопия настроек Mihomo')
+            rows.append((name,'Автокопия','Сохранена' if changed else 'Без изменений','На этом ПК'))
+        except Exception:
+            warnings.append('Автокопия не подтверждена')
+            rows.append((name,'Автокопия','Нет копии за этот опрос','Проверь SSH и журнал'))
+    return dict(checks=checks)
 
 
 INSTALL=ROOT/'installation.json'
@@ -1252,11 +1332,20 @@ class App:
         target=self.targets[int(self.grid.selection()[0])]
         self.confirm(lambda:select_proxy(i,g,target),cfg[i]['model']+' • '+g+'\nВыбрать '+target+'? Открытые соединения могут прерваться.')
     def backup_page(self):
+        top=row(self.body)
+        button(top,'Проверить архивы USB',lambda:self.go(dry_restore)).pack(side='left')
+        self.copy_enabled=tk.BooleanVar(value=not (ROOT/'autocopy.off').exists())
+        tk.Checkbutton(top,variable=self.copy_enabled,text='Копировать изменения Mihomo при диагностике',bg=BG,fg=INK,command=self.toggle_copy).pack(side='left',padx=8)
         bar=row(self.body);self.select_device(bar,self.list_files)
         button(bar,'Снять обе копии',lambda:self.go(backup_pair)).pack(side='left')
         button(bar,'Сравнить',lambda:self.backup_action(False)).pack(side='left',padx=6)
         button(bar,'Восстановить YAML',lambda:self.backup_action(True),True).pack(side='right')
         self.table(['Дата и время','Размер','SHA-256 набора'],[200,140,345]);self.list_files()
+    def toggle_copy(self):
+        flag=ROOT/'autocopy.off'
+        if self.copy_enabled.get():flag.unlink(missing_ok=True)
+        else:atomic(flag,b'off')
+        self.msg.config(text='Автокопии на ПК при диагностике. Фоновая проверка каждые 15 минут, пока включено наблюдение и открыта программа.' if self.copy_enabled.get() else 'Автокопии отключены.')
     def list_files(self):
         self.files=history_files(self.which.current())
         self.populate([(datetime.datetime.strptime(f.name[:15],'%Y%m%d-%H%M%S').strftime('%d.%m.%Y %H:%M:%S'),str(f.stat().st_size//1024)+' КБ',f.stem.split('-')[-1][:32]) for f in self.files])
@@ -1328,7 +1417,7 @@ if __name__=='__main__':
         app=App(root)
         app.go=lambda fn:None
         for page in range(10):app.show(page);root.update_idletasks()
-        app.show(5);app.stats_page();root.update_idletasks()
+        app.show(5);app.roster_page();app.show(5);app.stats_page();root.update_idletasks()
         root.destroy()
     else:
         App(root);root.mainloop()
