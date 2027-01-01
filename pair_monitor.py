@@ -179,13 +179,18 @@ def matches(query,name,ip,mac):
     compact=re.sub('[:-]','',q)
     return q in (name+' '+ip+' '+mac).casefold() or bool(compact and compact in norm(mac).replace(':','').lower())
 
-def collect(root,cfg,atomic,call,devices,checks=None):
+def collect(root,cfg,atomic,call,devices,checks=None,addresses=None):
     alerts=[];errors=[]
     for i,c in enumerate(cfg):
         try:
             d,=[x for x in devices if x['hw_id']==c['model']]
             db=read(root,c)
             response=call('get_router_state',dict(cid=d['cid'],sections=['mesh','clients','internet']),110+i*10)['sections']
+            if addresses is not None:
+                try:
+                    line,=[w for w in response['internet']['summary']['wan'] if w['link']=='up']
+                    addresses[i]=line['address']
+                except (KeyError,ValueError,TypeError):pass
             stamp=int(time.time())
             try:
                 mesh=response.get('mesh',{}).get('summary') or {}
