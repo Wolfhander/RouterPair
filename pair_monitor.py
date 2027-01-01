@@ -36,14 +36,35 @@ def read(root,c):
     f=file(root,c)
     return json.loads(f.read_text('utf8')) if f.exists() else {}
 
+def mesh_versions(call,mesh,base):
+    results=[]
+    for j,m in enumerate(mesh.get('members',[])):
+        cid=m.get('id')
+        version,note='Нет данных',''
+        if cid:
+            for k,method in enumerate(('get_device_info','get_device')):
+                try:
+                    data=call(method,dict(cid=cid),base+2*j+k)
+                    v=data['release'] if k else data['body']['version']
+                    if re.fullmatch('[a-zA-Z0-9._+-]{1,48}',v):
+                        version,note=v,'Из облака' if k else 'С устройства'
+                        break
+                except Exception:continue
+        results.append((version,note))
+    return results
+
 def clients(db,section,mesh,stamp):
     hosts=section['hosts']
     if not isinstance(hosts,list) or not hosts or len(hosts)!=section['total']:raise ValueError()
     old=db.get('clients',{})
     current={};events=[];alerts=[]
+    unique={}
     for v in hosts:
         mac=v.get('mac','').upper().replace('-',':')
-        if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}',mac) or mac in current or type(v.get('active'))!=bool:raise ValueError()
+        if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}',mac) or type(v.get('active'))!=bool:raise ValueError()
+        if mac not in unique or v['active']:unique[mac]=v
+    if sum(v['active'] for v in hosts)!=section['active']:raise ValueError()
+    for mac,v in unique.items():
         name=re.sub(r'[\x00-\x1f]',' ',str(v.get('name') or v.get('hostname') or 'Без имени'))[:64]
         ip=str(ipaddress.ip_address(v['ip'])) if v.get('ip') else '—'
         active=v['active']
@@ -55,7 +76,6 @@ def clients(db,section,mesh,stamp):
             events.append([stamp,'Подключён' if active else 'Отключён',name,ip,mac])
         elif old and not prev:
             events.append([stamp,'Новая запись',name,ip,mac])
-    if sum(x['on'] for x in current.values())!=section['active']:raise ValueError()
     for mac,v in old.items():
         if mac not in current and v['on']:
             events.append([stamp,'Нет в списке',v['name'],v['ip'],mac])
@@ -87,7 +107,9 @@ def collect(root,cfg,atomic,call,devices,checks=None):
             response=call('get_router_state',dict(cid=d['cid'],sections=['mesh','clients','internet']),110+i*10)['sections']
             stamp=int(time.time())
             try:
-                new=clients(db,response['clients']['summary'],response['mesh']['summary'],stamp)
+                mesh=response.get('mesh',{}).get('summary') or {}
+                new=clients(db,response['clients']['summary'],mesh,stamp)
+                db['mesh_versions']=mesh_versions(call,mesh,2000+i*1000)
                 alerts.extend(c['model']+' • '+x for x in new)
             except Exception:errors.append(c['model']+' • клиенты')
             try:
