@@ -6,6 +6,33 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_map(self):
+        mac='02:00:00:00:00:AA'
+        buddy='02:00:00:00:00:BB'
+        db=dict(clients={mac:dict(on=True),buddy:dict(on=True)})
+        def fake(name,args,i):
+            if name=='get_router_state':
+                return {'sections':{'clients':{'raw':{'show':{'device-list':{'host':[]}}}}}}
+            station=dict(mac=mac,ap='WifiMaster1/AccessPoint0',rssi=-58,txrate=300)
+            return {'router_response':{'parse':{'station':[station] if args['cid']=='b' else []}}}
+        mesh=dict(members=[dict(id='b',state='online',mac=buddy.lower())])
+        self.assertFalse(rp.pm.topology(db,fake,dict(cid='a'),mesh,100))
+        self.assertEqual(db['mesh_macs'],[buddy])
+        self.assertEqual(db['clients'][mac]['parent'],1)
+        for val in ('5 ГГц','-58','300'):self.assertIn(val,db['clients'][mac]['link'])
+        self.assertIn('1000',rp.pm.link_details(dict(port=2,speed=1000)))
+        for q in ('demo','192.0','00-aa','0000aa'):
+            self.assertTrue(rp.pm.matches(q,'Demo','192.0.2.1',mac))
+        self.assertFalse(rp.pm.matches('zzz','Demo','192.0.2.1',mac))
+
+    def test_roaming(self):
+        mac='02:00:00:00:00:AA'
+        db=dict(clients={mac:dict(on=True)})
+        def fake(name,args,i):
+            if name=='get_router_state':raise TimeoutError
+            return {'router_response':{'parse':{'station':[dict(mac=mac)]}}}
+        self.assertEqual(rp.pm.topology(db,fake,dict(cid='a'),dict(members=[dict(id='b',state='online')]),80),['порты'])
+        self.assertNotIn('parent',db['clients'][mac])
     def test_mesh_versions(self):
         def fake(method,args,i):
             if args['cid']=='first':return {'body':{'version':'5.1'}}
