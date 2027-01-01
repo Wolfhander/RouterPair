@@ -31,7 +31,7 @@ class Checks(unittest.TestCase):
             self.assertEqual(scan()[1][0][2],'—')
             self.assertEqual(len(rp.local_access_history()['rows']),2)
             for f in Path(folder).iterdir():
-                self.assertNotIn('dummy_',f.read_text())
+                self.assertNotIn('dummy_',f.read_text(encoding='utf-8'))
     def test_access_change(self):
         old={'WebDAV':'private','IPv4':['port1']}
         self.assertEqual(rp.security_delta(old,{'WebDAV':'public'}),[('WebDAV','private','public')])
