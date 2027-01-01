@@ -6,6 +6,19 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_pair_preview(self):
+        old=b'rules:\n  - DOMAIN,example.org,DIRECT\n'
+        new=old.replace(b'DIRECT',b'PROXY')
+        self.assertEqual(rp.pair_details(old,old,{},{}),[])
+        rows=rp.pair_details(new,old,{'PROXY':'B'},{'PROXY':'A'})
+        self.assertEqual(rows[0][1:],('DOMAIN,example.org,DIRECT','DOMAIN,example.org,PROXY'))
+        self.assertEqual(rows[1][1:],('A','B'))
+
+    def test_pair_hidden(self):
+        rows=rp.pair_details(b'proxies:\n  password: confidential\nrules:\n  - confidential\n',b'',{}, {})
+        self.assertEqual(len(rows),2)
+        self.assertNotIn('confidential',str(rows))
+
     def test_subscription_audit(self):
         raw=['']*4+['1798809701','1798809300','1798809301 END 0']
         audit=rp.subscription_audit
