@@ -6,6 +6,36 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_security_history(self):
+        body='service http\nip http security-level public ssl\nip http webdav\n    security-level private\nip telnet\n    security-level private\nsecret dummy_secret\n'
+        cfg=[dict(host='host',model='A'),dict(host='other',model='B')]
+        mapping=dict(protocol='tcp',port=2345,**{'to-port':'5678','to-address':'192.0.2.2'})
+        state={'prompt':'ok'}
+        def call(name,args,index):
+            if name=='get_device_config':return dict(body=body)
+            if args['command'].endswith('pinhole'):return dict(router_response=dict(parse={'prompt':'ok'}))
+            return dict(router_response=dict(parse=state))
+        with tempfile.TemporaryDirectory() as folder,patch.object(rp,'ROOT',Path(folder)),patch.object(rp,'cfg',cfg):
+            scan=lambda:rp.security_scan(call,dict(cid='dummy_device'),0)
+            rows,changes,errors,_=scan()
+            self.assertFalse(errors or changes)
+            self.assertIn(('A','WebDAV','Частная сеть',''),rows)
+            self.assertIn(('A','Веб-панель','Публичный HTTPS',''),rows)
+            state['entry']=[mapping]
+            self.assertEqual(len(scan()[1]),1)
+            mapping['packets']=7
+            self.assertFalse(scan()[1])
+            state.clear()
+            self.assertEqual(scan()[2],['UPnP IPv4'])
+            state['prompt']='ok'
+            self.assertEqual(scan()[1][0][2],'—')
+            self.assertEqual(len(rp.local_access_history()['rows']),2)
+            for f in Path(folder).iterdir():
+                self.assertNotIn('dummy_',f.read_text())
+    def test_access_change(self):
+        old={'WebDAV':'private','IPv4':['port1']}
+        self.assertEqual(rp.security_delta(old,{'WebDAV':'public'}),[('WebDAV','private','public')])
+        self.assertEqual(rp.security_delta(old,{'IPv4':['port2']}),[('IPv4','—','port2'),('IPv4','port1','—')])
     def test_tunnel(self):
         peer=dict(enabled=True,online=True)
         data=dict(wireguard=dict(status='up',peer=[peer]))
