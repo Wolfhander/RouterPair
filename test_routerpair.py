@@ -6,6 +6,22 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_mesh_versions(self):
+        def fake(method,args,i):
+            if args['cid']=='first':return {'body':{'version':'5.1'}}
+            if method=='get_device':return {'release':'4.2'}
+            raise TimeoutError
+        mesh=dict(members=[dict(id='first'),dict(id='second'),{}])
+        self.assertEqual(rp.pm.mesh_versions(fake,mesh,100),
+                         [('5.1','С устройства'),('4.2','Из облака'),('Нет данных','')])
+
+    def test_duplicate_client(self):
+        v=dict(mac='02:00:00:00:00:01',active=True)
+        db={}
+        for hosts in ([v,dict(v,active=False)], [dict(v,active=False),v]):
+            rp.pm.clients(db,dict(hosts=hosts,total=2,active=1),{},10)
+            self.assertTrue(db['clients'][v['mac']]['on'])
+            self.assertEqual(db['events'],[])
     def test_portable(self):
         x=dict(model='Demo',host='192.0.2.1',port='22',torrent='192.0.2.2',
                key='dummy.pub',hosts='dummy',panel='https://dummy@example.org/path?dummy',ui='http://example.org:1000/dummy',token='dummy')
