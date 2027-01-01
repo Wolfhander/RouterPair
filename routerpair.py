@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.11.0"
+VERSION="3.11.1"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -1639,6 +1639,65 @@ class App:
             group(key,label)
         if not groups and not found:card('Нет совпадений' if db.get('stamp') else 'Нет снимка',[])
         cv.configure(scrollregion=(0,0,width,max(y,cv.winfo_height())))
+    def compare_signal(self,db,mac):
+        names=db['clients']
+        others=sorted((m for m in names if m!=mac and db.get('signals',{}).get(m)),
+                      key=lambda m:(not names[m]['on'],names[m]['name'].casefold()))
+        if not others:
+            messagebox.showinfo('Сигнал','Нужны замеры ещё одного Wi-Fi-устройства. Обновите карту.')
+            return
+        win=tk.Toplevel(self.w,bg=BG)
+        win.title('RouterPair · Сравнение Wi-Fi')
+        panel=frame(win,BG);panel.pack(padx=18,pady=16,fill='both',expand=True)
+        text(panel,'Сравнить с устройством этой сети',11,INK,True).pack(anchor='w')
+        bar=row(panel)
+        choice=ttk.Combobox(bar,state='readonly',width=43,
+                            values=[names[m]['name']+'   ·   '+m for m in others])
+        choice.pack(side='left',fill='x',expand=True,pady=10)
+        choice.current(0)
+        span=ttk.Combobox(bar,state='readonly',width=11,values=['1 час','24 часа','7 дней','30 дней'])
+        span.current(1);span.pack(side='right',padx=6)
+        graph=tk.Canvas(panel,width=610,height=340,bg=WHITE,highlightthickness=0)
+        graph.pack(fill='both',expand=True)
+        note=text(panel,'',10,MUTE,wraplength=600,justify='left')
+        note.pack(anchor='w',pady=8)
+        def draw(*_):
+            graph.delete('all')
+            other=others[choice.current()]
+            points=pm.paired_signal(db,mac,other,[1,24,168,720][span.current()],time.time())
+            width=max(610,graph.winfo_width())
+            colors=[TEAL,'#ffc680' if DARK else '#a54608']
+            for i,key in enumerate((mac,other)):
+                graph.create_text(18,20+i*26,anchor='w',fill=colors[i],font=('Segoe UI',10,'bold'),
+                                  text='●  '+names[key]['name'][:38]+'   ·   '+key)
+            if not points:
+                note.config(text='Нет общих замеров. Выберите другой период или обновите карту.')
+                return
+            start,end=points[0][0],points[-1][0]
+            values=[r for _,a,b in points for r in (a,b)]
+            low=min(-80,int(min(values)//10)*10)
+            high=max(-40,int(max(values)//10+1)*10)
+            def y(r):return 285-205*(r-low)/(high-low)
+            for level in range(low,high+1,10):
+                graph.create_text(28,y(level),text=str(level),fill=MUTE)
+                graph.create_line(52,y(level),width-24,y(level),fill=MUTE if level==-70 else BG,dash=(4,4))
+            for i,color in enumerate(colors):
+                prev=None
+                for t,a,b in points:
+                    x=56+(width-86)*(t-start)/(end-start) if end>start else width/2
+                    v=y((a,b)[i])
+                    if prev and t-prev[2]<=1800:graph.create_line(*prev[:2],x,v,fill=color,width=2)
+                    radius=4-i*2
+                    graph.create_oval(x-radius,v-radius,x+radius,v+radius,fill=color,outline='')
+                    prev=x,v,t
+            for x,t in [(103,start),(width-82,end)]:
+                graph.create_text(x,315,text=time.strftime('%d.%m %H:%M:%S',time.localtime(t)),fill=MUTE)
+            diff=sum(a-b for _,a,b in points)/len(points)
+            note.config(text=f'Общих замеров {len(points)}   ·   Последний {points[-1][1]} / {points[-1][2]} дБм   ·   Средняя разница {diff:+.1f} дБ (первый минус второй).\nЧем выше линия, тем сильнее сигнал на роутере. История включает все диапазоны.')
+        choice.bind('<<ComboboxSelected>>',draw)
+        span.bind('<<ComboboxSelected>>',draw)
+        graph.bind('<Configure>',draw)
+
     def device_detail(self,db,mac):
         v=db['clients'][mac]
         win=tk.Toplevel(self.w,bg=BG)
@@ -1651,6 +1710,7 @@ class App:
             line('Счётчики роутера, МиБ   RX %.2f   TX %.2f'%(v['rxbytes']/1048576,v['txbytes']/1048576))
         data=db.get('signals',{}).get(mac,[])
         if data:
+            button(box,'Сравнить сигнал',lambda:self.compare_signal(db,mac),True,mini=True).pack(anchor='w',padx=12,pady=3)
             line('Сигнал Wi-Fi, дБм   ·   '+str(len(data))+' замеров',True)
             graph=tk.Canvas(box,width=490,height=160,bg=WHITE,highlightthickness=0);graph.pack()
             start,end=data[0][0],data[-1][0]
