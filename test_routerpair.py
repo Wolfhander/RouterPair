@@ -6,6 +6,13 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_subscription_audit(self):
+        raw=['']*4+['1798809701','1798809300','1798809301 END 0']
+        audit=rp.subscription_audit
+        self.assertEqual(audit(raw,'2027-01-01T13:15:00.717505442Z')[::2],('END 0','Время согласуется'))
+        self.assertEqual(audit(raw,'2027-01-01T01:15:00Z')[2],'Чтение до обновления')
+        self.assertEqual(audit(raw[:6],None)[0],'Нет записи END')
+        self.assertEqual(audit(raw+['1798809400 END 5'],None)[0],'Ошибка 5')
     def test_paired_signal(self):
         db={'signals':{'a':[[1,-41],[4200,-72],[4400,-69],[4500,-65]],
                        'b':[[1,-42],[4210,-51],[4400,-60],[4500,0]]}}
@@ -255,12 +262,13 @@ class Checks(unittest.TestCase):
             self.assertFalse(chain)
 
     def test_cron(self):
-        api=lambda path:{'/version':{'version':'1'},'/proxies':{'proxies':{'PROXY':{'now':'X'}}},'/providers/proxies/ABVPN-source':{'proxies':[{'name':'Demo'}]}}.get(path,{'delay':44})
+        api=lambda path:{'/version':{'version':'1'},'/proxies':{'proxies':{'PROXY':{'now':'X'}}},'/providers/proxies/ABVPN-source':{'updatedAt':'2023-11-14T22:13:20Z','proxies':[{'name':'Demo'}]}}.get(path,{'delay':44})
         with patch.object(rp,'module',return_value={'api':api}),patch.object(rp,'ssh',return_value=b'200000\non\non\n0\n1700000100\n1700000000\n1700000000 END 0\n'):
             with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)):
                 rows,alarms,chain=rp.report(0)
             self.assertFalse(alarms)
             self.assertTrue(any(x[1]=='Запуск ABVPN №1' and x[-1]=='Успешно' for x in rows))
+            self.assertTrue(any(x[1]=='Чтение Mihomo' and x[-1]=='Время согласуется' for x in rows))
             self.assertEqual(chain,'PROXY → X')
 
 class PanelTests(__import__('unittest').TestCase):
