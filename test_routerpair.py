@@ -6,6 +6,18 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_domain_priority(self):
+        y=b'rules:\n'+b'  - AND,((SRC-IP-CIDR,192.0.2.1/32),(SRC-PORT,1234)),DIRECT\n'*2
+        y+=b'  - DOMAIN-SUFFIX,example.org,DIRECT\n  - DOMAIN,a.example.org,PROXY\n  - MATCH,PROXY\n'
+        self.assertIn('Конфликт',rp.domain_rows(y)[1][4])
+        z=rp.domain_rule(y,'a.example.org','PROXY')
+        self.assertTrue(z.startswith(y.split(b'  - DOMAIN')[0]))
+        self.assertEqual(rp.domain_summary(rp.domain_rows(z),'a.example.org'),'№ 3 DOMAIN PROXY')
+        self.assertIn('DIRECT',rp.domain_summary(rp.domain_rows(z),'b.example.org'))
+        self.assertEqual(z,rp.domain_rule(z,'a.example.org','PROXY'))
+        self.assertIn('Повтор',rp.domain_rows(y.replace(b'org,PROXY',b'org,DIRECT'))[1][4])
+        self.assertEqual(rp.domain_summary(rp.domain_rows(z),'badexample.org'),'Нет простого совпадения')
+
     def test_pair_preview(self):
         old=b'rules:\n  - DOMAIN,example.org,DIRECT\n'
         new=old.replace(b'DIRECT',b'PROXY')
