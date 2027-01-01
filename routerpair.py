@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.9.1"
+VERSION="3.10.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -1513,31 +1513,73 @@ class App:
         self.go(version_report)
     def network_map(self):
         for c in self.mapbox.winfo_children():c.destroy()
+        self.mapbox.columnconfigure((0,1),weight=1,uniform='maps')
+        self.mapbox.rowconfigure(0,weight=1)
         for i,c in enumerate(cfg):
-            db=pm.read(ROOT,c)
-            hosts=db.get('clients',{})
-            count=sum(v['on'] for v in hosts.values())
             box=frame(self.mapbox)
-            box.pack(side='left',fill='both',expand=True,padx=4)
-            text(box,c['model']+'   •   '+(str(count)+' в сети' if db.get('stamp') else 'Нет снимка'),12,TEAL,True).pack(anchor='w',padx=10,pady=5)
-            text(box,'Опрос '+pm.clock(db.get('stamp')),9,MUTE).pack(anchor='w',padx=10)
-            tree=ttk.Treeview(box,show='tree',height=10,selectmode='browse')
-            scroll=ttk.Scrollbar(box,command=tree.yview)
-            tree.configure(yscrollcommand=scroll.set)
-            scroll.pack(side='right',fill='y');tree.pack(fill='both',expand=True)
-            root=tree.insert('','end',text=c['model']+'   '+c['host'],open=True)
-            versions=db.get('mesh_versions',[])
-            for j,(model,ip,online,stations) in enumerate(db.get('mesh',[])):
-                node=tree.insert(root,'end',text=f'{model}   {ip}   '+('в сети' if online else 'нет связи'),open=True)
-                v,note=versions[j] if j<len(versions) else ('Обновите карту','')
-                tree.insert(node,'end',text='Прошивка  '+v+('  •  '+note if note else ''))
-            if not db.get('stamp'):continue
-            for active in (True,False):
-                group=tree.insert(root,'end',text=('Клиенты сети' if active else 'Не в сети')+'  •  '+str(count if active else len(hosts)-count),open=active)
-                for mac,v in sorted(hosts.items(),key=lambda x:x[1]['name'].lower()):
-                    if v['on']!=active:continue
-                    child=tree.insert(group,'end',text=v['name']+'   '+v['ip'])
-                    tree.insert(child,'end',text=mac+'   •   '+pm.clock(v['seen']))
+            box.grid(row=0,column=i,sticky='nsew',padx=4)
+            db=pm.read(ROOT,c)
+            canvas=tk.Canvas(box,bg=WHITE,highlightthickness=0,width=1,height=1,yscrollincrement=20)
+            scroll=ttk.Scrollbar(box,command=canvas.yview)
+            canvas.configure(yscrollcommand=scroll.set)
+            scroll.pack(side='right',fill='y');canvas.pack(fill='both',expand=True)
+            canvas.bind('<MouseWheel>',lambda e:e.widget.yview_scroll(-int(e.delta/120),'units'))
+            canvas.bind('<Configure>',lambda e,d=db,r=c:self.draw_map(e.widget,d,r))
+    def draw_map(self,cv,db,c):
+        cv.delete('all')
+        width=max(250,cv.winfo_width())
+        y=8
+        query=self.device_query.get().strip()
+        def card(title,details,tone=INK,fill='#f3f7fa',indent=0):
+            nonlocal y
+            x=9+indent
+            top=y
+            if indent:
+                cv.create_line(x-10,y-5,x-10,y+16,x,y+16,fill='#89bcb6',width=2)
+                cv.create_oval(x-13,y+13,x-7,y+19,fill=TEAL,outline='')
+            y+=5
+            for k,line in enumerate([title]+details):
+                obj=cv.create_text(x+9,y,anchor='nw',width=width-x-26,text=line,
+                    font=('Segoe UI',10 if not k else 9,'bold' if not k else 'normal'),
+                    fill=tone if not k else ('#d4e9f4' if fill==NAV else MUTE))
+                y=cv.bbox(obj)[3]+2
+            y+=4
+            bg=cv.create_rectangle(x,top,width-7,y,fill=fill,outline='')
+            cv.tag_lower(bg)
+            y+=5
+        hosts=db.get('clients',{})
+        mesh=db.get('mesh',[])
+        macs=db.get('mesh_macs',[])
+        groups={}
+        online=0
+        for mac,v in sorted(hosts.items(),key=lambda x:x[1]['name'].casefold()):
+            if mac in macs:continue
+            online+=int(v['on'])
+            if not pm.matches(query,v['name'],v['ip'],mac):continue
+            parent=v.get('parent',-1) if v['on'] else -2
+            groups.setdefault(parent,[]).append((mac,v))
+        count=str(online)+' клиентов в сети' if db.get('stamp') else 'Нет снимка'
+        card(c['model']+'   •   '+count,[c['host']+'   ·   '+pm.clock(db.get('stamp'))],WHITE,NAV)
+        def clients(j):
+            for mac,v in groups.get(j,[]):
+                info=v.get('link','Нет данных о канале') if v['on'] else 'В сети ранее  ·  '+pm.clock(v['seen'])
+                card(v['name'],[v['ip']+'   ·   '+mac,info],INK if v['on'] else MUTE,indent=17)
+        versions=db.get('mesh_versions',[])
+        found=False
+        for j,(model,ip,on,_) in enumerate(mesh):
+            mac=macs[j] if j<len(macs) else ''
+            if not groups.get(j+1) and not pm.matches(query,model+' '+hosts.get(mac,{}).get('name',''),ip,mac):continue
+            found=True
+            version,note=versions[j] if j<len(versions) else ('Обновите карту','')
+            card(model+('   •   в сети' if on else '   •   нет связи'),
+                 [ip+'   '+mac,'Прошивка  '+version+'  '+note],TEAL,PALE)
+            clients(j+1)
+        for key,label in [(0,'Wi-Fi роутера'),(-1,'Ethernet и прочие подключения'),(-2,'Не в сети')]:
+            if groups.get(key):
+                card(label+'   •   '+str(len(groups[key])),[],TEAL,PALE)
+                clients(key)
+        if query and not groups and not found:card('Нет совпадений',[])
+        cv.configure(scrollregion=(0,0,width,max(y,cv.winfo_height())))
     def client_history(self):
         if self.busy:return
         for c in self.body.winfo_children():c.destroy()
@@ -1578,6 +1620,12 @@ class App:
         if i==6:
             button(bar,'Обновить карту',lambda:self.go(network_poll),True).pack(side='left')
             button(bar,'История устройств',self.client_history).pack(side='left',padx=8)
+            text(bar,'Имя, IP или MAC',9,MUTE).pack(side='left',padx=4)
+            self.device_query=tk.StringVar()
+            search=ttk.Entry(bar,textvariable=self.device_query,width=17)
+            search.pack(side='left',expand=True,fill='x',padx=4)
+            button(bar,'×',lambda:self.device_query.set(''),mini=True).pack(side='left')
+            self.device_query.trace_add('write',lambda *_:self.network_map())
             self.mapbox=frame(self.body,BG);self.mapbox.pack(fill='both',expand=True,pady=10)
             self.network_map();self.go(network_poll)
             return
@@ -1674,7 +1722,7 @@ class App:
     def handle_result(self,v):
         new=v.get('client_alerts',[])
         for device in new:record('Новый MAC • '+device)
-        if new and self.monitor.get():
+        if new and (self.monitor.get() or v.get('network')):
             messagebox.showinfo('Новые MAC-адреса','Проверь устройства. Телефон может менять MAC.\n'+'\n'.join(new[:10]))
         if v.get('network'):
             self.network_map()
