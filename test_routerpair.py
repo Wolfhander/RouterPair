@@ -6,6 +6,26 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_reserve_transitions(self):
+        name='ABVPN PRO Резервирование'
+        ps={'PROXY':{'now':name},name:{'type':'Fallback','now':'A','all':['A','B']}}
+        with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'cfg',[dict(model='X',host='a'),dict(model='X',host='b')]):
+            rp.reserve_log(0,ps)
+            self.assertEqual(len(rp.reserve_log(0,ps)),1)
+            ps[name]['now']='B'
+            self.assertEqual(rp.reserve_log(0,ps)[0][1],'B')
+            ps['PROXY']['now']='DIRECT'
+            self.assertEqual(len(rp.reserve_log(0,ps)),3)
+            self.assertEqual(rp.reserve_log(1),[])
+
+    def test_archive_preview_stale(self):
+        f=Path('demo.tar')
+        with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'cfg',[{}]),patch.object(rp,'history_files',return_value=[f]),patch.object(rp,'unpack',return_value=((b'mode: rule',b''),{})),patch.object(rp,'module'),patch.object(rp,'proxies',return_value={}),patch.object(rp,'read',side_effect=[(b'mode: global',b''),(b'mode: direct',b'')]),patch.object(rp,'stage') as stage:
+            result=rp.restore(0,f,False)
+            self.assertEqual(result['rows'][0][0],'mode')
+            with self.assertRaisesRegex(rp.Stop,'изменилось'):rp.restore(0,f,True,result['revision'])
+            stage.assert_not_called()
+
     def test_domain_priority(self):
         y=b'rules:\n'+b'  - AND,((SRC-IP-CIDR,192.0.2.1/32),(SRC-PORT,1234)),DIRECT\n'*2
         y+=b'  - DOMAIN-SUFFIX,example.org,DIRECT\n  - DOMAIN,a.example.org,PROXY\n  - MATCH,PROXY\n'
