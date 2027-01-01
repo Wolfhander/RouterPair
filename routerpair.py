@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.13.0"
+VERSION="3.14.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -646,11 +646,36 @@ def restore(i,f,write):
         stage(m,current,(archived[0],current[1]),sel,before)
         record(cfg[i]['model']+' • Восстановлены YAML и выбор групп')
         return 'Восстановление проверено. Текущая подписка сохранена.'
-def domain_rule(data,host,action):
+def domain_rows(data):
+    rows=[]
+    pos=0
+    for line in diff_sections(data).get('rules',[]):
+        if not line.lstrip().startswith('- '):continue
+        pos+=1
+        m=re.fullmatch(r'- (DOMAIN|DOMAIN-SUFFIX),([a-zA-Z0-9.-]+),(DIRECT|PROXY)',line.strip())
+        if not m:continue
+        kind,name,target=m.groups();name=name.lower()
+        first=next((r for r in rows if r[2]==name and (kind=='DOMAIN' or r[1]=='DOMAIN-SUFFIX') or r[1]=='DOMAIN-SUFFIX' and name.endswith('.'+r[2])),None)
+        issue=('Конфликт' if first[3]!=target else 'Повтор')+' с № '+str(first[0]) if first else ''
+        rows.append((pos,kind,name,target,issue))
+    return rows
+
+def domain_summary(rows,name):
+    for pos,kind,domain,target,_ in rows:
+        if name==domain or kind=='DOMAIN-SUFFIX' and name.endswith('.'+domain):
+            return f'№ {pos} {kind} {target}'
+    return 'Нет простого совпадения'
+
+def normalize_domain(host):
     domain=host.strip().rstrip('.').lower().encode('idna').decode('ascii')
-    check(action in ('DIRECT','PROXY','Удалить') and len(domain)<=253 and
+    check(len(domain)<=253 and not domain.endswith('-') and
           re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*',domain)
           and len(domain.split('.')[-1])<=63,'Укажи домен без пути, протокола и порта')
+    return domain
+
+def domain_rule(data,host,action):
+    domain=normalize_domain(host)
+    check(action in ('DIRECT','PROXY','Удалить'),'Выбери действие')
     lines=data.decode('utf-8').splitlines(keepends=True)
     roots=[i for i,l in enumerate(lines) if re.fullmatch(r'rules:\s*(?:#.*)?',l.rstrip())]
     check(len(roots)==1,'Ожидается один блок rules')
@@ -665,6 +690,9 @@ def domain_rule(data,host,action):
         j=hits[0]
         check(lines[j].strip().lower() in [('- '+target+k).lower() for k in ('DIRECT','PROXY')],'Сложное правило. Проверь в XKeen UI')
         if action=='Удалить':del lines[j]
+        elif any(r[1]=='DOMAIN' and r[2]==domain and (r[3]!=action or r[4].startswith("Конфликт")) and r[4] for r in domain_rows(data)):
+            del lines[j]
+            return domain_rule(''.join(lines).encode(),domain,action)
         else:lines[j]=re.sub(r'(?i)(DIRECT|PROXY)(?=\s*$)',action,lines[j])
     else:
         check(action!='Удалить','Нет точного правила DOMAIN')
@@ -672,7 +700,7 @@ def domain_rule(data,host,action):
         lines.insert(rules[1]+1,re.match(r'[ \t]*',ref)[0]+'- '+target+action+('\r\n' if ref.endswith('\r\n') else '\n'))
     return ''.join(lines).encode()
 
-def apply_domain(host,action):
+def apply_domain(host,action,revision):
     with (ROOT/'lock').open('a+b') as f:
         msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
         check(cfg[0]['host']!=cfg[1]['host'] and not (ROOT/'pending').exists(),'Проверь подключения и предыдущие операции')
@@ -682,6 +710,7 @@ def apply_domain(host,action):
         def nc(y):return rewrite(y,cfg[0]['torrent'],cfg[1]['torrent'])
         check(nc(old[0][0])==old[1][0] and choices[0]==choices[1],'Сначала сравни и синхронизируй настройки')
         check(choices[0].get('PROXY') and old[0][0].count(b'external-controller: 127.0.0.1:9090')==1,'Проверь PROXY и локальный API')
+        check(h(old[0][0])==revision,'Правила изменились. Открой редактор заново.')
         y=domain_rule(old[0][0],host,action)
         if y==old[0][0]:return 'Правило уже действует на обоих устройствах'
         new=[(y,old[0][1]),(nc(y),old[1][1])]
@@ -1537,19 +1566,56 @@ class App:
             return dict(rows=observations(i,days=days),note=note)
         self.go(load_stats)
     def rule_dialog(self):
-        if self.busy:return
-        w=tk.Toplevel(self.w);w.title('Правило для двух роутеров');w.transient(self.w);w.grab_set()
-        tk.Label(w,text='Точный домен без https:// и пути. Поддомены не включаются.').pack(padx=22,pady=14)
-        host=ttk.Entry(w,width=48);host.pack();host.focus_set()
-        choice=ttk.Combobox(w,state='readonly',values=['DIRECT','PROXY','Удалить'])
-        choice.current(0);choice.pack(pady=12)
+        self.go(lambda:dict(rule_data=read(module(False))[0]))
+    def rule_editor(self,data):
+        items=domain_rows(data)
+        w=tk.Toplevel(self.w,bg=BG);w.title('RouterPair · Правила доменов');w.geometry('900x540')
+        w.transient(self.w);w.grab_set()
+        text(w,'Правила основного роутера',15,INK,True).pack(anchor='w',padx=18,pady=10)
+        bar=row(w);bar.pack_configure(padx=18)
+        query=tk.StringVar();issues=tk.BooleanVar()
+        text(bar,'Поиск').pack(side='left')
+        ttk.Entry(bar,textvariable=query,width=36).pack(side='left',padx=10)
+        ttk.Checkbutton(bar,text='Только конфликты и повторы',variable=issues).pack(side='left')
+        text(w,'Учитываются простые DOMAIN и DOMAIN-SUFFIX. Наборы правил, IP и условия клиента могут изменить маршрут.',9,MUTE).pack(anchor='w',padx=18,pady=8)
+        edit=row(w);edit.pack_configure(side='bottom',padx=18,pady=16)
+        host=ttk.Entry(edit,width=38);host.pack(side='left')
+        choice=ttk.Combobox(edit,state='readonly',values=['DIRECT','PROXY','Удалить'],width=11)
+        choice.current(0);choice.pack(side='left',padx=8)
+        text(w,'Выбери строку или введи точный домен. Изменения касаются только DOMAIN, без поддоменов.',10,MUTE).pack(side='bottom',anchor='w',padx=18)
+        area=frame(w);area.pack(fill='both',expand=True,padx=18,pady=10)
+        table=ttk.Treeview(area,columns=('n','kind','domain','target','issue'),show='headings',selectmode='browse')
+        for col,title,width in zip(table['columns'],['№','Тип','Домен','Маршрут','Проверка'],[48,145,270,100,230]):
+            table.heading(col,text=title);table.column(col,width=width,anchor='w')
+        scroll=ttk.Scrollbar(area,command=table.yview);scroll.pack(side='right',fill='y')
+        table.configure(yscrollcommand=scroll.set);table.pack(fill='both',expand=True)
+        def refresh(*args):
+            table.delete(*table.get_children())
+            for item in items:
+                if query.get().strip().lower() in item[2] and (not issues.get() or item[4]):
+                    table.insert('','end',values=item)
+        query.trace_add('write',refresh);issues.trace_add('write',refresh);refresh()
+        def select(event):
+            if table.selection():
+                host.delete(0,'end');host.insert(0,table.set(table.selection()[0],'domain'))
+        table.bind('<<TreeviewSelect>>',select)
         def submit():
+            if self.busy:return
             value=host.get().strip();action=choice.get()
-            if not value:return
-            w.destroy()
-            self.confirm(lambda:apply_domain(value,action),value+'  →  '+action+'\nСохранить копии и применить сначала на основном, затем на ведомом? Возможен перерыв прокси. При сбое второго первый сохранит изменение.')
-        button(w,'Проверить и применить',submit,True).pack(pady=14)
+            try:
+                new=domain_rule(data,value,action)
+                domain=normalize_domain(value)
+            except (Stop,UnicodeError) as e:
+                messagebox.showwarning('Домен',str(e),parent=w);return
+            if new==data:
+                messagebox.showinfo('Домен','Точное правило уже записано.',parent=w);return
+            prompt=domain+'  •  '+action+'\n'+domain_summary(items,domain)+'  →  '+domain_summary(domain_rows(new),domain)
+            if messagebox.askyesno('Перенос на оба роутера',prompt+'\nПоказано первое простое совпадение. Новое или перекрытое правило получит приоритет после правил торрента.\n\nСохранить копии и применить на основном, затем на ведомом? Возможен перерыв прокси. При сбое второго первый сохранит изменение.',parent=w,default='no'):
+                w.destroy();self.go(lambda:apply_domain(value,action,h(data)))
+        button(edit,'Предпросмотр',submit,True).pack(side='right')
+        button(edit,'Закрыть',w.destroy).pack(side='right',padx=8)
     def sync(self):
+        self.action('Домены Mihomo','Поиск конфликтов и редактирование точных правил на обоих роутерах.','Правила',self.rule_dialog)
         self.action('Перенос настроек','Сначала проверь изменения. IP торрента и файл поставщика останутся местными.','Посмотреть перенос',lambda:self.go(lambda:mirror(True)),True)
         self.action('Резервные копии','Архивы содержат данные подписки. Храни их в защищённом месте.','Создать копии',lambda:self.go(backup_pair))
         self.action('Обновление ABVPN','Для совместимого скрипта на основном роутере. Запускается на ведомом в 04:15 и 16:15.','Настроить',lambda:self.confirm(deploy,'Скопировать файлы подписки и скрипт из /opt/etc/abvpn на ведомый, выполнить его от root и добавить расписание?'))
@@ -1994,6 +2060,9 @@ class App:
         table.bind('<Double-1>',detail)
 
     def handle_result(self,v):
+        if 'rule_data' in v:
+            self.rule_editor(v['rule_data'])
+            return 'Правила основного загружены.'
         if 'revision' in v:
             self.diff_window(v)
             return 'Предпросмотр готов. Настройки не изменены.'
