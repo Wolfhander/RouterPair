@@ -6,6 +6,34 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_domain_rules(self):
+        source=b'rules:\r\n'+b'  - AND,((SRC-IP-CIDR,192.0.2.1/32),(SRC-PORT,1234)),DIRECT\r\n'*2+b'  - MATCH,PROXY\r\n'
+        y=rp.domain_rule(source,'Example.org','DIRECT')
+        self.assertIn(b'  - DOMAIN,example.org,DIRECT\r\n  - MATCH',y)
+        self.assertEqual(y,rp.domain_rule(y,'example.org','DIRECT'))
+        z=rp.domain_rule(y,'example.org','PROXY')
+        self.assertIn(b'DOMAIN,example.org,PROXY',z)
+        self.assertEqual(source,rp.domain_rule(z,'example.org','Удалить'))
+        for bad in ['https://example.org','example.org,REJECT','localhost','192.0.2.1','*.example.org']:
+            with self.assertRaises((ValueError,rp.Stop)):rp.domain_rule(source,bad,'PROXY')
+
+    def test_sampling(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'cfg',[dict(model='X',host='a'),dict(model='X',host='b')]):
+            def sample(days,ms):
+                return dict(time=rp.datetime.datetime.fromtimestamp(rp.time.time()-days*86400,rp.datetime.timezone.utc).isoformat(),delay=ms)
+            items=[dict(name='Demo',history=[sample(0,20),sample(2,0),sample(12,40),sample(31,13)])]
+            self.assertEqual(rp.observations(0,items)[0][1],'1')
+            self.assertEqual(rp.observations(0,items,7)[0][1:3],('2','50.0%'))
+            self.assertEqual(rp.observations(0,days=30)[0][1:4],('3','66.7%','30 мс'))
+            self.assertEqual(rp.observations(1),[])
+
+    def test_unsafe_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'20000101-000000.tar'
+            with rp.tarfile.open(p,'w') as t:t.addfile(rp.tarfile.TarInfo('../outside'))
+            p.with_suffix('.sha256').write_text(rp.h(p.read_bytes())+'  '+p.name)
+            with self.assertRaisesRegex(rp.Stop,'путь'):rp.recovery_script(p)
+
     def test_recent_checks(self):
         self.assertEqual(rp.recent_checks({}),'—')
         self.assertEqual(rp.recent_checks({'history':[{'delay':n} for n in [0,0,45,0,21]]}),'2/5')
@@ -61,9 +89,10 @@ class Checks(unittest.TestCase):
             self.assertFalse(chain)
 
     def test_cron(self):
-        api=lambda path:{'/version':{'version':'1'},'/proxies':{'proxies':{'PROXY':{'now':'X'}}}}.get(path,{'delay':44})
+        api=lambda path:{'/version':{'version':'1'},'/proxies':{'proxies':{'PROXY':{'now':'X'}}},'/providers/proxies/ABVPN-source':{'proxies':[{'name':'Demo'}]}}.get(path,{'delay':44})
         with patch.object(rp,'module',return_value={'api':api}),patch.object(rp,'ssh',return_value=b'200000\non\non\n0\n1700000100\n1700000000\n1700000000 END 0\n'):
-            rows,alarms,chain=rp.report(0)
+            with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)):
+                rows,alarms,chain=rp.report(0)
             self.assertFalse(alarms)
             self.assertTrue(any(x[1]=='Запуск ABVPN №1' and x[-1]=='Успешно' for x in rows))
             self.assertEqual(chain,'PROXY → X')
