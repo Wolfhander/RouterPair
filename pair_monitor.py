@@ -70,7 +70,7 @@ def clients(db,section,mesh,stamp):
         active=v['active']
         prev=old.get(mac)
         current[mac]=dict(name=name,ip=ip,on=active,seen=stamp if active else (prev or {}).get('seen',0))
-        if old and not prev and active:
+        if old and active and (not prev or not prev.get('seen')):
             events.append([stamp,'Новый MAC',name,ip,mac]);alerts.append(name+' • '+mac)
         elif prev and prev['on']!=active:
             events.append([stamp,'Подключён' if active else 'Отключён',name,ip,mac])
@@ -98,6 +98,56 @@ def sample(db,stamp,system,stat,delay):
     if rows and stamp-rows[-1][0]<5:return
     db['samples']=[s for s in rows if s[0]>=stamp-30*86400][-7999:]+[[stamp,cpu,round(ram,1),rx,tx,delay]]
 
+def norm(mac):
+    return str(mac or '').upper().replace('-',':')
+
+def link_details(h):
+    def num(key):
+        x=h.get(key)
+        return x if type(x) in (float,int) and 0<x<1000000 else None
+    if h.get('ap'):
+        radio=str(h['ap']).split('/')[0]
+        band={'WifiMaster0':'2,4 ГГц','WifiMaster1':'5 ГГц'}.get(radio,'')
+        items=['Wi-Fi '+band]
+        if type(h.get('rssi')) in (int,float) and -130<h['rssi']<0:
+            items.append(str(h['rssi'])+' дБм')
+        if num('txrate'):items.append(f"TX {h['txrate']} Мбит/с")
+        return '  ·  '.join(items)
+    if h.get('port') is not None:
+        return 'Ethernet  ·  порт '+str(h['port'])[:8]+(f"  ·  {h['speed']} Мбит/с" if num('speed') else '')
+    return 'Подключение не определено'
+
+def topology(db,call,d,mesh,base):
+    members=mesh.get('members',[])
+    db['mesh_macs']=[norm(m.get('mac')) for m in members]
+    errors=[]
+    try:
+        data=call('get_router_state',dict(cid=d['cid'],raw=True,sections=['clients']),base)
+        for h in data['sections']['clients']['raw']['show']['device-list']['host']:
+            v=db['clients'].get(norm(h.get('mac')))
+            if v and h.get('active') and v['on']:v['link']=link_details(h)
+    except Exception:errors.append('порты')
+    seen={}
+    for j,node in enumerate([d]+members):
+        if j and node.get('state')!='online':continue
+        try:
+            resp=call('cli_show',dict(cid=node['id'] if j else d['cid'],command='show associations'),base+1+j)
+            for h in resp['router_response']['parse'].get('station',[]):
+                mac=norm(h.get('mac'))
+                if mac in db['clients'] and db['clients'][mac]['on']:
+                    seen.setdefault(mac,{})[j]=link_details(h)
+        except Exception:errors.append('Wi-Fi '+str(j+1))
+    for mac,hits in seen.items():
+        if len(hits)==1:
+            j,link=next(iter(hits.items()))
+            db['clients'][mac].update(parent=j,link=link)
+    return errors
+
+def matches(query,name,ip,mac):
+    q=query.strip().casefold()
+    compact=re.sub('[:-]','',q)
+    return q in (name+' '+ip+' '+mac).casefold() or bool(compact and compact in norm(mac).replace(':','').lower())
+
 def collect(root,cfg,atomic,call,devices,checks=None):
     alerts=[];errors=[]
     for i,c in enumerate(cfg):
@@ -111,6 +161,7 @@ def collect(root,cfg,atomic,call,devices,checks=None):
                 new=clients(db,response['clients']['summary'],mesh,stamp)
                 db['mesh_versions']=mesh_versions(call,mesh,2000+i*1000)
                 alerts.extend(c['model']+' • '+x for x in new)
+                errors.extend(c['model']+' • '+e for e in topology(db,call,d,mesh,5000+i*1000))
             except Exception:errors.append(c['model']+' • клиенты')
             try:
                 def show(cmd,j):
