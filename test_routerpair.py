@@ -6,6 +6,17 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_map_labels(self):
+        for n,word in [(1,'клиент'),(2,'клиента'),(11,'клиентов'),(21,'клиент'),(112,'клиентов')]:
+            self.assertEqual(rp.pm.client_count(n),f'{n} {word} в сети')
+        self.assertLess(rp.pm.sort_key(('',dict(ip='192.0.2.2')),'IP'),rp.pm.sort_key(('',dict(ip='192.0.2.10')),'IP'))
+
+    def test_last_address(self):
+        mac='02:00:00:00:00:11'
+        db={}
+        for active,ip in [(True,'192.0.2.1'),(False,'0.0.0.0'),(False,None)]:
+            rp.pm.clients(db,dict(total=1,active=int(active),hosts=[dict(mac=mac,active=active,ip=ip)]),{},100)
+        self.assertEqual(db['clients'][mac]['last_ip'],'192.0.2.1')
     def test_map(self):
         mac='02:00:00:00:00:AA'
         buddy='02:00:00:00:00:BB'
