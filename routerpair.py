@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.5.0"
+VERSION="3.6.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -703,10 +703,43 @@ def observations(i,items=(),days=1):
         db.execute('DELETE FROM samples WHERE stamp<?',(now-30*86400,))
         return [(n,str(cnt),f'{100*ok/cnt:.1f}%',str(round(avg))+' мс' if avg else '—',time.strftime('%d.%m %H:%M',time.localtime(last))) for n,cnt,ok,avg,last in db.execute('SELECT node,count(*),sum(ms>0),avg(nullif(ms,0)),max(stamp) FROM samples WHERE router=? AND stamp>=? GROUP BY node ORDER BY node',(key,now-days*86400))]
 
+def roster(i,items=None):
+    import sqlite3
+    from contextlib import closing
+    key=h((cfg[i]['model']+'|'+cfg[i]['host']).encode())
+    with closing(sqlite3.connect(ROOT/'availability.db',timeout=6)) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS roster(router TEXT PRIMARY KEY, nodes TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS changes(router TEXT, stamp INTEGER, event TEXT, node TEXT)')
+        now=int(time.time())
+        if items is not None:
+            nodes=[v['name'] for v in items]
+            check(nodes and len(nodes)==len(set(nodes)) and all(0<len(n)<=85 and not re.search(r'[\x00-\x1f@/?=]|[a-zA-Z0-9_-]{30,}',n) for n in nodes),'Проверь названия узлов')
+            old=db.execute('SELECT nodes FROM roster WHERE router=?',(key,)).fetchone()
+            before=set(json.loads(old[0])) if old else set()
+            for event,diff in [('Добавлен' if old else 'Первый снимок',set(nodes)-before),('Удалён',before-set(nodes))]:
+                db.executemany('INSERT INTO changes VALUES(?,?,?,?)',[(key,now,event,n) for n in sorted(diff)])
+            db.execute('INSERT OR REPLACE INTO roster VALUES(?,?)',(key,json.dumps(nodes)))
+        db.execute('DELETE FROM changes WHERE stamp<?',(now-30*86400,))
+        return [(time.strftime('%d.%m %H:%M',time.localtime(t)),e,n) for t,e,n in db.execute('SELECT stamp,event,node FROM changes WHERE router=? ORDER BY stamp DESC,rowid DESC',(key,))]
+
+def reserve_info(ps,items):
+    g=ps.get('ABVPN PRO Резервирование',{})
+    names=set(g.get('all') or [])
+    live={p['name']:p.get('alive') for p in items}
+    if not names or g.get('type')!='Fallback' or any(type(live.get(n))!=bool for n in names):
+        return 'Нет данных','Проверь состав группы','Группа резервирования не подтверждена'
+    count=sum(live[n] for n in names)
+    spares=max(0,count-1)
+    warning=['Нет рабочих узлов ABVPN PRO','Нет запасных узлов ABVPN PRO','Остался один запасной узел ABVPN PRO'][count] if count<3 else ''
+    return f'{count} из {len(names)}',f'Запасных • {spares}',warning
+
 def collect(i,m):
     data=m['api']('/providers/proxies/ABVPN-source')
     check(data.get('proxies'),'Нет узлов ABVPN')
     observations(i,data['proxies'])
+    roster(i,data['proxies'])
+    return data['proxies']
 
 def report(i):
     name=cfg[i]['model'];rows=[];warnings=[];chain=''
@@ -768,10 +801,15 @@ ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $
                 warnings.append('Ведомый не отвечает по SSH и TCP 443')
         rows.append((name,'Entware','Нет данных','Проверь VPN и ключи'))
         return rows,warnings,chain
-    try:collect(i,m)
+    items=None
+    try:items=collect(i,m)
     except Exception:warnings.append('Не удалось записать историю ABVPN')
     try:
         ps=proxies(m);chain=route_chain(ps)
+        if items and 'ABVPN PRO Резервирование' in ps:
+            value,detail,warning=reserve_info(ps,items)
+            rows.append((name,'Доступно ABVPN PRO',value,detail))
+            if warning:warnings.append(warning)
         rows.append((name,'Маршрут PROXY',chain.split(' → ')[-1],ps['PROXY'].get('now','—')))
         delay=m['api']('/proxies/PROXY/delay?timeout=8000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204')['delay']
         check(delay>0,'Нет ответа')
@@ -1061,6 +1099,27 @@ class App:
         i=self.which.current()
         role=('kn','nc')[i]
         self.confirm(lambda:export_recovery(role),'Последний локальный архив MCP '+role.upper()+' / '+cfg[i]['model']+'. Проверь соответствие модели. Проверить SHA-256 и создать рядом Linux-скрипт?\n\nСкопируй .tar и .sh в закрытую папку Linux. Архив содержит ключи! Подключи пустой раздел ext4 на новой флешке, затем sudo bash имя.sh /mnt/usb (укажи точку монтирования). Форматирования и записи на роутер сейчас не будет.')
+    def roster_page(self):
+        if self.busy:return
+        i=self.which.current()
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Прокси',lambda:self.show(5)).pack(side='right')
+        self.select_device(bar,self.roster_refresh)
+        self.which.current(i)
+        button(bar,'Обновить',self.roster_refresh,True).pack(side='left')
+        text(self.body,'Состав ABVPN в Mihomo  •  Время обнаружения изменений на этом ПК за 30 дней',10,MUTE).pack(anchor='w',pady=12)
+        self.table(['Обнаружено','Изменение','Сервер'],[140,155,400])
+        self.roster_refresh()
+    def roster_refresh(self):
+        if self.busy:return
+        i=self.which.current()
+        def fetch():
+            try:items=collect(i,module(i))
+            except Exception:return dict(rows=roster(i),note='Нет свежего снимка. Показан локальный журнал.')
+            current=[('Сейчас','Доступен' if p.get('alive') else 'Нет ответа' if p.get('history') else 'Нет замеров',p['name']) for p in items]
+            return dict(rows=current+roster(i),note=f'В подписке • {len(items)}. Потеря связи с узлом не считается удалением.')
+        self.go(fetch)
     def stats_page(self):
         if self.busy:return
         for c in self.body.winfo_children():c.destroy()
@@ -1174,7 +1233,8 @@ class App:
         self.select_device(bar,lambda:self.proxy_query(reset=True))
         self.group=ttk.Combobox(bar,width=25,state='readonly',values=['PROXY']);self.group.current(0)
         self.group.pack(side='left',ipady=4);self.group.bind('<<ComboboxSelected>>',lambda e:self.proxy_query())
-        button(bar,'Проверить ABVPN',lambda:self.proxy_query(True)).pack(side='left',padx=8)
+        button(bar,'Проверить',lambda:self.proxy_query(True)).pack(side='left',padx=4)
+        button(bar,'Состав',self.roster_page).pack(side='left')
         button(bar,'Выбрать',self.pick_proxy,True).pack(side='right')
         text(self.body,'Успешно / всего за последние 10 проверок Mihomo. Прочерк означает отсутствие данных.',9,MUTE).pack(anchor='w',pady=(8,0))
         self.table(['Выбор','Узел или группа','Состояние','Задержка','Успешно / всего'],[60,260,110,95,130])
