@@ -6,6 +6,11 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_paired_signal(self):
+        db={'signals':{'a':[[1,-41],[4200,-72],[4400,-69],[4500,-65]],
+                       'b':[[1,-42],[4210,-51],[4400,-60],[4500,0]]}}
+        self.assertEqual(rp.pm.paired_signal(db,'a','b',1,5000),[(4400,-69,-60)])
+        self.assertFalse(rp.pm.paired_signal(db,'a','c',1,5000))
     def test_map_labels(self):
         for n,word in [(1,'клиент'),(2,'клиента'),(11,'клиентов'),(21,'клиент'),(112,'клиентов')]:
             self.assertEqual(rp.pm.client_count(n),f'{n} {word} в сети')
