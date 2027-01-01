@@ -1,0 +1,140 @@
+"""Local observations for RouterPair. No credentials in transferable profiles."""
+import ctypes as ct
+import hashlib,ipaddress,json,re,time,urllib.parse
+from pathlib import Path
+
+def portable(records):
+    if len(records)!=2:raise ValueError()
+    result=[]
+    for r in records:
+        if not re.fullmatch(r'[A-Za-z0-9._-]{1,48}',r['model']):raise ValueError()
+        if not 1<=int(r['port'])<=65535:raise ValueError()
+        item=dict(model=r['model'],port=str(int(r['port'])),key='',hosts='')
+        for k in ('host','torrent'):item[k]=str(ipaddress.IPv4Address(r[k]))
+        for k in ('panel','ui'):
+            u=urllib.parse.urlsplit(r[k])
+            if u.scheme not in ('http','https') or not u.hostname or not re.fullmatch('[a-z0-9.-]+',u.hostname):raise ValueError()
+            item[k]=u.scheme+'://'+u.hostname+(':'+str(u.port) if u.port else '')
+        result.append(item)
+    return result
+
+class Blob(ct.Structure):
+    _fields_=[('size',ct.c_uint32),('data',ct.c_void_p)]
+
+def protect(data,decode=False):
+    buf=ct.create_string_buffer(data)
+    src=Blob(len(data),ct.addressof(buf));dst=Blob()
+    fn=ct.windll.crypt32.CryptUnprotectData if decode else ct.windll.crypt32.CryptProtectData
+    if not fn(ct.byref(src),None,None,None,None,1,ct.byref(dst)):raise ct.WinError()
+    try:return ct.string_at(dst.data,dst.size)
+    finally:ct.windll.kernel32.LocalFree(ct.c_void_p(dst.data))
+
+def file(root,c):
+    return root/('network-'+hashlib.sha256((c['model']+'|'+c['host']).encode()).hexdigest()+'.json')
+
+def read(root,c):
+    f=file(root,c)
+    return json.loads(f.read_text('utf8')) if f.exists() else {}
+
+def clients(db,section,mesh,stamp):
+    hosts=section['hosts']
+    if not isinstance(hosts,list) or not hosts or len(hosts)!=section['total']:raise ValueError()
+    old=db.get('clients',{})
+    current={};events=[];alerts=[]
+    for v in hosts:
+        mac=v.get('mac','').upper().replace('-',':')
+        if not re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}',mac) or mac in current or type(v.get('active'))!=bool:raise ValueError()
+        name=re.sub(r'[\x00-\x1f]',' ',str(v.get('name') or v.get('hostname') or 'Без имени'))[:64]
+        ip=str(ipaddress.ip_address(v['ip'])) if v.get('ip') else '—'
+        active=v['active']
+        prev=old.get(mac)
+        current[mac]=dict(name=name,ip=ip,on=active,seen=stamp if active else (prev or {}).get('seen',0))
+        if old and not prev and active:
+            events.append([stamp,'Новый MAC',name,ip,mac]);alerts.append(name+' • '+mac)
+        elif prev and prev['on']!=active:
+            events.append([stamp,'Подключён' if active else 'Отключён',name,ip,mac])
+        elif old and not prev:
+            events.append([stamp,'Новая запись',name,ip,mac])
+    if sum(x['on'] for x in current.values())!=section['active']:raise ValueError()
+    for mac,v in old.items():
+        if mac not in current and v['on']:
+            events.append([stamp,'Нет в списке',v['name'],v['ip'],mac])
+    db.update(clients=current,events=(events+db.get('events',[]))[:1000],stamp=stamp,
+              mesh=[(str(m.get('model','Mesh'))[:48],str(m.get('ip') or '—'),m.get('state')=='online',m.get('associations')) for m in mesh.get('members',[])])
+    return alerts
+
+def sample(db,stamp,system,stat,delay):
+    used,total=map(int,system['memory'].split('/'))
+    cpu=float(system['cpuload']);ram=100*used/total
+    if not (0<=cpu<=100 and 0<=ram<=100):raise ValueError()
+    rx=tx=None
+    if stat:
+        now=[float(stat['timestamp']),int(stat['rxbytes']),int(stat['txbytes']),stat['wan']]
+        prev=db.get('counter')
+        if prev and prev[3]==now[3] and 0<now[0]-prev[0]<=1800 and now[1]>=prev[1] and now[2]>=prev[2]:
+            rx,tx=[round((now[i]-prev[i])*8/(now[0]-prev[0])/1e6,3) for i in [1,2]]
+        db['counter']=now
+    rows=db.get('samples',[])
+    if rows and stamp-rows[-1][0]<5:return
+    db['samples']=[s for s in rows if s[0]>=stamp-30*86400][-7999:]+[[stamp,cpu,round(ram,1),rx,tx,delay]]
+
+def collect(root,cfg,atomic,call,devices,checks=None):
+    alerts=[];errors=[]
+    for i,c in enumerate(cfg):
+        try:
+            d,=[x for x in devices if x['hw_id']==c['model']]
+            db=read(root,c)
+            response=call('get_router_state',dict(cid=d['cid'],sections=['mesh','clients','internet']),110+i*10)['sections']
+            stamp=int(time.time())
+            try:
+                new=clients(db,response['clients']['summary'],response['mesh']['summary'],stamp)
+                alerts.extend(c['model']+' • '+x for x in new)
+            except Exception:errors.append(c['model']+' • клиенты')
+            try:
+                def show(cmd,j):
+                    return call('cli_show',dict(cid=d['cid'],command='show '+cmd),110+i*10+j)['router_response']['parse']
+                system=show('system',1)
+                stat=None
+                try:
+                    wan,=[x['id'] for x in response['internet']['summary']['wan'] if x['link']=='up']
+                    if re.fullmatch(r'[A-Za-z]+[0-9]+',wan):
+                        stat=show('interface '+wan+' stat',2)
+                        stat['wan']=wan
+                except Exception:pass
+                delay=None
+                if checks:
+                    for _,key,val,_ in checks[i][0]:
+                        if key=='Тест PROXY' and val.split()[0].isdigit():delay=int(val.split()[0])
+                sample(db,stamp,system,stat,delay)
+            except Exception:errors.append(c['model']+' • графики')
+            atomic(file(root,c),json.dumps(db,ensure_ascii=False).encode())
+        except Exception:errors.append(c['model'])
+    return alerts,errors
+
+def clock(t):return time.strftime('%d.%m %H:%M',time.localtime(t)) if t else '—'
+
+def graph(canvas,series,index,days,colors):
+    canvas.delete('all')
+    w=max(360,canvas.winfo_width());height=max(190,canvas.winfo_height())
+    end=int(time.time());start=end-days*86400
+    sets=[[(v[0],v[index]) for v in records if start<=v[0]<=end and v[index] is not None] for records in series]
+    if not any(sets):
+        canvas.create_text(w/2,height/2,text='Ожидаются замеры. Для скорости нужны два опроса WAN.',fill='#395467')
+        return
+    first=max(start,min(s[0][0] for s in sets if s)-30)
+    end=max(first+60,end)
+    peak=100 if index<=2 else max(0.01,max(y for s in sets for _,y in s)*1.12)
+    left,right,top,bottom=70,w-45,24,height-48
+    for j in range(5):
+        y=top+(bottom-top)*j/4
+        canvas.create_line(left,y,right,y,fill='#deeaef')
+        canvas.create_text(left-9,y,text=f'{peak*(1-j/4):.3g}',anchor='e',fill='#475c70')
+        x=left+(right-left)*j/4
+        canvas.create_text(x,bottom+20,text=clock(first+(end-first)*j/4),fill='#475c70')
+    for s,color in zip(sets,colors):
+        prev=None
+        for stamp,val in s:
+            x=left+(right-left)*(stamp-first)/(end-first);y=bottom-(bottom-top)*val/peak
+            if prev and stamp-prev[2]<=1800:canvas.create_line(*prev[:2],x,y,width=2,fill=color)
+            if len(s)<100 or not prev or stamp-prev[2]>1800:canvas.create_oval(x-3,y-3,x+3,y+3,fill=color,outline='')
+            prev=x,y,stamp
