@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.12.0"
+VERSION="3.13.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -176,7 +176,49 @@ from tkinter import ttk,messagebox
 import queue,threading,webbrowser,urllib.request,xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 WIN=Path(os.environ['SystemRoot'])/'System32'
-def mirror(preview):
+def diff_sections(data):
+    sections={'@':[]}
+    key='@'
+    for line in data.decode('utf-8-sig').splitlines(keepends=True):
+        match=re.match(r'^([a-zA-Z0-9_-]+):',line)
+        if match:key=match[1]
+        sections.setdefault(key,[]).append(line)
+    return sections
+
+def diff_label(s):
+    if not isinstance(s,str) or not re.fullmatch(r'[\w .#()|+–—❯🇦-🇿-]{1,90}',s) or re.search(r'[a-zA-Z0-9_-]{24,}',s):
+        return 'Скрыто'
+    return s
+
+def pair_details(target,current,x,y):
+    import difflib
+    a,b=map(diff_sections,(target,current))
+    rows=[]
+    def rule(line):
+        value=line.strip().removeprefix('- ').strip()
+        if re.fullmatch(r'DOMAIN(?:-SUFFIX)?,[a-zA-Z0-9.-]+,(?:DIRECT|PROXY)|MATCH,(?:DIRECT|PROXY)',value):
+            return value
+        return 'Скрытая строка • '+h(line.encode())[:8]
+    for key in sorted(set(a)|set(b)):
+        left,right=a.get(key,[]),b.get(key,[])
+        if left==right:continue
+        if key!='rules':
+            label=key if key in ('dns','proxies','proxy-groups','proxy-providers','rule-providers','tun','sniffer','hosts','listeners','profile','mode','log-level') else 'Прочее'
+            rows.append((label,'Раздел • '+h(''.join(right).encode())[:8] if right else '—','Раздел • '+h(''.join(left).encode())[:8] if left else '—'))
+            continue
+        for op,i,j,k,l in difflib.SequenceMatcher(None,right,left,autojunk=False).get_opcodes():
+            if op=='equal':continue
+            for n in range(max(j-i,l-k)):
+                if (right[i+n].strip() if i+n<j else '') in ('','rules:') and (left[k+n].strip() if k+n<l else '') in ('','rules:'):continue
+                old=rule(right[i+n]) if i+n<j else '—'
+                new=rule(left[k+n]) if k+n<l else '—'
+                rows.append(('Правила • строка '+str((i if new=='—' else k)+n+1),old,new))
+    if target!=current and not rows:rows.append(('Порядок разделов / кодировка','Текущий YAML','YAML основного'))
+    for key in sorted(set(x)|set(y)):
+        if x.get(key)!=y.get(key):rows.append(('Группа • '+diff_label(key),diff_label(y.get(key,'—')),diff_label(x.get(key,'—'))))
+    return rows
+
+def mirror(preview,revision=None):
     check(cfg[0]['host']!=cfg[1]['host'],'Укажи разные IP для SSH')
     with (ROOT/'lock').open('a+b') as f:
         msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
@@ -190,9 +232,11 @@ def mirror(preview):
         target=(rewrite(a[0],cfg[0]['torrent'],cfg[1]['torrent']),b[1])
         diff=[name for name,u,v in zip(['YAML','поставщик','выбор групп'],[*target,x],[*b,y]) if u!=v]
         if not diff:return 'Правила и выбор совпадают. Файлы подписок обновляются отдельно.'
-        if preview:return 'Будут перенесены на ведомый — '+', '.join(diff)
+        sig=h(b'\0'.join([a[0],b[0],json.dumps([x,y,cfg],sort_keys=True).encode()]))
+        if preview:return dict(rows=pair_details(target[0],b[0],x,y),revision=sig)
+        check(sig==revision,'Снимок устарел. Повтори сравнение.')
         save('KN',a,x);save('NC',b,y)
-        check(read(k)==a and read(n)==b and selectors(proxies(k))==x,'Настройки изменились. Сравни ещё раз.')
+        check(read(k)==a and read(n)==b and selectors(proxies(k))==x and selectors(proxies(n))==y,'Настройки изменились. Сравни ещё раз.')
         if target!=b:stage(n,b,target,x,y)
         else:
             try:choose(n,x);verify(n,x)
@@ -1506,8 +1550,7 @@ class App:
             self.confirm(lambda:apply_domain(value,action),value+'  →  '+action+'\nСохранить копии и применить сначала на основном, затем на ведомом? Возможен перерыв прокси. При сбое второго первый сохранит изменение.')
         button(w,'Проверить и применить',submit,True).pack(pady=14)
     def sync(self):
-        self.action('Сравнение','Проверить YAML и выбранные группы без записи.','Сравнить',lambda:self.go(lambda:mirror(True)))
-        self.action('Перенос настроек','Правила и порядок из основного YAML заменят настройки ведомого. IP торрента и файл поставщика останутся местными.','Сохранить на ведомом',lambda:self.confirm(lambda:mirror(False),'Сохранить копии и применить конфигурацию на ведомом? Возможен перерыв связи.'),True)
+        self.action('Перенос настроек','Сначала проверь изменения. IP торрента и файл поставщика останутся местными.','Посмотреть перенос',lambda:self.go(lambda:mirror(True)),True)
         self.action('Резервные копии','Архивы содержат данные подписки. Храни их в защищённом месте.','Создать копии',lambda:self.go(backup_pair))
         self.action('Обновление ABVPN','Для совместимого скрипта на основном роутере. Запускается на ведомом в 04:15 и 16:15.','Настроить',lambda:self.confirm(deploy,'Скопировать файлы подписки и скрипт из /opt/etc/abvpn на ведомый, выполнить его от root и добавить расписание?'))
     def install_dialog(self):
@@ -1917,7 +1960,43 @@ class App:
         self.table(['Локальное время','Событие'],[185,510]);self.load_log()
     def load_log(self):
         self.populate([(s[:19],s[21:]) for s in reversed(EVENTS.read_text('utf8').splitlines())] if EVENTS.exists() else [])
+    def diff_window(self,v):
+        win=tk.Toplevel(self.w,bg=BG)
+        win.title('RouterPair · Перенос на ведомый')
+        win.geometry('920x530')
+        win.transient(self.w)
+        win.grab_set()
+        text(win,'Изменения на '+cfg[1]['model']+'   •   '+str(len(v['rows'])),15,INK,True).pack(anchor='w',padx=16,pady=10)
+        text(win,'Слева текущее состояние, справа результат переноса. Двойной щелчок открывает строку полностью.',10,MUTE).pack(anchor='w',padx=16)
+        bar=row(win);bar.pack_configure(side='bottom',padx=16,pady=12)
+        def apply():
+            win.destroy()
+            self.confirm(lambda:mirror(False,v['revision']),'Сохранить копии и перенести YAML и выбор групп на ведомый? Возможен перерыв связи.')
+        button(bar,'Закрыть',win.destroy).pack(side='left')
+        button(bar,'Перенести на ведомый',apply,True).pack(side='right')
+        text(win,'Для закрытых разделов показаны короткие контрольные суммы. Подписки и адреса торрента сохраняются.',9,MUTE).pack(side='bottom',anchor='w',padx=16)
+        box=frame(win);box.pack(fill='both',expand=True,padx=16,pady=12)
+        table=ttk.Treeview(box,columns=('key','old','new'),show='headings',selectmode='browse')
+        for k,title,width in [('key','Раздел',190),('old','Сейчас',325),('new','После переноса',325)]:
+            table.heading(k,text=title,anchor='w')
+            table.column(k,width=width)
+        scroll=ttk.Scrollbar(box,command=table.yview)
+        scroll.pack(side='right',fill='y')
+        table.configure(yscrollcommand=scroll.set)
+        table.pack(fill='both',expand=True)
+        table.tag_configure('diff',background=PALE,foreground=INK)
+        for i,r in enumerate(v['rows']):table.insert('','end',iid=str(i),values=r,tags=('diff',) if i%2==0 else ())
+        def detail(e):
+            item=table.identify_row(e.y)
+            if item:
+                key,old,new=v['rows'][int(item)]
+                messagebox.showinfo(key,'Сейчас\n'+old+'\n\nПосле переноса\n'+new,parent=win)
+        table.bind('<Double-1>',detail)
+
     def handle_result(self,v):
+        if 'revision' in v:
+            self.diff_window(v)
+            return 'Предпросмотр готов. Настройки не изменены.'
         new=v.get('client_alerts',[])
         for device in new:record('Новый MAC • '+device)
         if new and (self.monitor.get() or v.get('network')):
