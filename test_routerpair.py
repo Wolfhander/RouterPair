@@ -6,6 +6,44 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_portable(self):
+        x=dict(model='Demo',host='192.0.2.1',port='22',torrent='192.0.2.2',
+               key='dummy.pub',hosts='dummy',panel='https://dummy@example.org/path?dummy',ui='http://example.org:1000/dummy',token='dummy')
+        data=rp.pm.portable([x,x])
+        self.assertNotIn('dummy',str(data))
+        self.assertEqual(data[0]['ui'],'http://example.org:1000')
+        self.assertEqual(data[1]['hosts'],'')
+    def test_vault(self):
+        secret=b'unit-test'
+        encrypted=rp.pm.protect(secret)
+        self.assertNotEqual(secret,encrypted)
+        self.assertEqual(rp.pm.protect(encrypted,True),secret)
+    def test_clients(self):
+        db={}
+        x=dict(mac='02:00:00:00:00:01',name='demo',ip='192.0.2.1',active=True)
+        data=dict(hosts=[x],total=1,active=1)
+        def observe():return rp.pm.clients(db,data,{},1000)
+        self.assertFalse(observe())
+        self.assertFalse(db['events'])
+        data['total']=2
+        with self.assertRaises(ValueError):observe()
+        self.assertFalse(db['events'])
+        data['hosts'].append(dict(x,mac='02:00:00:00:00:02'))
+        data['active']=2
+        self.assertEqual(len(observe()),1)
+        self.assertFalse(observe())
+        x['active']=False;data['active']=1
+        observe()
+        self.assertEqual(db['events'][0][1],'Отключён')
+    def test_speed(self):
+        db={}
+        def sample(t,n):
+            rp.pm.sample(db,t,dict(memory='1/2',cpuload=15),dict(timestamp=t,rxbytes=n,txbytes=n*2,wan='test'),45)
+            return db['samples'][-1][3:5]
+        self.assertEqual(sample(10,0),[None,None])
+        self.assertEqual(sample(20,1250000),[1,2])
+        self.assertEqual(sample(30,0),[None,None])
+        self.assertEqual(sample(5000,10000000),[None,None])
     def test_security_history(self):
         body='service http\nip http security-level public ssl\nip http webdav\n    security-level private\nip telnet\n    security-level private\nsecret dummy_secret\n'
         cfg=[dict(host='host',model='A'),dict(host='other',model='B')]
