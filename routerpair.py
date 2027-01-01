@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.15.0"
+VERSION="3.16.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -633,7 +633,8 @@ def proxy_rows(i,group,probe=False):
         m['api']('/providers/proxies/ABVPN-source/healthcheck')
         ps=proxies(m)
     observe_reserve(i,ps)
-    try:collect(i,m)
+    audit={}
+    try:collect(i,m,audit)
     except Exception:pass
     groups=sorted(k for k,v in ps.items() if v.get('all') and k!='GLOBAL')
     if group not in groups:group='PROXY'
@@ -642,7 +643,7 @@ def proxy_rows(i,group,probe=False):
         v=ps.get(name,{})
         ms=(v.get('history') or [{}])[-1].get('delay')
         items.append(('●' if name==g.get('now') else '',name,'Нет связи' if v.get('alive') is False else 'Доступен' if v.get('alive') else '—',str(ms)+' мс' if ms else '—',recent_checks(v)))
-    return dict(rows=items,groups=groups,group=group,manual=g.get('type')=='Selector',note=route_chain(ps))
+    return dict(rows=items,groups=groups,group=group,manual=g.get('type')=='Selector',note=route_chain(ps),incidents=audit.get('events',[]))
 def select_proxy(i,g,target):
     m=module(i);v=proxies(m)[g]
     check(v.get('type')=='Selector' and target in v['all'],'Доступен только ручной выбор')
@@ -926,9 +927,14 @@ def collect(i,m,audit=None):
     if audit is not None:audit['read']=data.get('updatedAt')
     observations(i,data['proxies'])
     roster(i,data['proxies'])
+    if audit is not None:
+        try:
+            updates=incident_update(i,{'ABVPN':[v['name'] for v in data['proxies']]})
+            audit['events']=[cfg[i]['model']+' • '+k+' • '+msg for k,msg in updates]
+        except Exception:audit['events']=['Не удалось сохранить уведомления ABVPN']
     return data['proxies']
 
-def report(i):
+def report(i,events=None):
     name=cfg[i]['model'];rows=[];warnings=[];chain=''
     try:
         m=module(i)
@@ -992,6 +998,7 @@ ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $
     audit={}
     try:items=collect(i,m,audit)
     except Exception:warnings.append('Не удалось записать историю ABVPN')
+    if events is not None:events.extend(audit.get('events',[]))
     if audit:
         job,label,state=subscription_audit(raw,audit['read'])
         rows.append((name,'Итог запуска',job,'Журнал ABVPN'))
@@ -1171,12 +1178,81 @@ def security_pair(call=None,devices=None):
             result.append((name,'Netcraze Cloud','Нет данных','Проверь подключение'))
     return dict(rows=result,security_alerts=alerts,note=('Нет полных данных • '+', '.join(missing)) if missing else 'Проверено '+time.strftime('%H:%M')+' • Показаны настройки, доступность из интернета не проверялась')
 
+def incident_db():
+    import sqlite3
+    db=sqlite3.connect(ROOT/'incidents.db',timeout=3)
+    db.execute('CREATE TABLE IF NOT EXISTS baseline(profile TEXT, kind TEXT, value TEXT, PRIMARY KEY(profile,kind))')
+    db.execute('CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER, model TEXT, kind TEXT, detail TEXT, seen INTEGER DEFAULT 0)')
+    return db
+
+def incident_update(i,values=None,messages=()):
+    from contextlib import closing
+    model=cfg[i]['model']
+    profile=h((model+'|'+cfg[i]['host']).encode())
+    with closing(incident_db()) as db,db:
+        db.execute('BEGIN IMMEDIATE')
+        now=int(time.time())
+        db.execute('DELETE FROM incidents WHERE stamp<?',(now-90*86400,))
+        events=list(messages)
+        for kind,value in (values or {}).items():
+            if kind=='WAN IPv4':
+                try:ip=ipaddress.IPv4Address(str(value))
+                except ValueError:continue
+                if ip.is_unspecified or ip.is_loopback or ip.is_multicast:continue
+                value=str(ip)
+            elif kind=='WireGuard':
+                if value not in ('В сети','Нет связи'):continue
+            elif kind=='Запасные':
+                if type(value)!=int or value<0:continue
+            elif kind=='ABVPN':
+                if not value:continue
+                value=sorted(set(value))
+            else:continue
+            prev=db.execute('SELECT value FROM baseline WHERE profile=? AND kind=?',(profile,kind)).fetchone()
+            old=json.loads(prev[0]) if prev else None
+            if old==value:continue
+            db.execute('INSERT OR REPLACE INTO baseline VALUES(?,?,?)',(profile,kind,json.dumps(value)))
+            if old is None:
+                if value=='Нет связи' or value==0:events.append((kind,'Нет связи' if kind=='WireGuard' else 'Нет запасных узлов'))
+                continue
+            if kind=='ABVPN':
+                for label,nodes in [('Добавлены',set(value)-set(old)),('Удалены',set(old)-set(value))]:
+                    if nodes:events.append((kind,label+' • '+', '.join(sorted(nodes))))
+            else:
+                label=('Снижение • ' if value<old else 'Увеличение • ') if kind=='Запасные' else ''
+                events.append((kind,label+str(old)+' → '+str(value)))
+        db.executemany('INSERT INTO incidents(stamp,model,kind,detail) VALUES(?,?,?,?)',[(now,model,k,d) for k,d in events])
+    return events
+
+def incident_rows(mark=()):
+    from contextlib import closing
+    with closing(incident_db()) as db,db:
+        if mark:db.executemany('UPDATE incidents SET seen=1 WHERE id=?',[(x,) for x in mark])
+        return db.execute('SELECT id,stamp,model,kind,detail,seen FROM incidents WHERE stamp>=? ORDER BY id DESC',(int(time.time())-90*86400,)).fetchall()
+
+def incident_poll(addresses,alerts,checks=None):
+    notes=[]
+    for i,c in enumerate(cfg):
+        prefix=c['model']+' • '
+        values={'WAN IPv4':addresses.get(i)}
+        if checks:
+            for _,key,val,detail in checks[i][0]:
+                if key=='WireGuard0':values['WireGuard']=val
+                if key=='Доступно ABVPN PRO' and detail.startswith('Запасных • '):
+                    values['Запасные']=int(detail.split()[-1])
+        try:
+            events=incident_update(i,values,[('Новый MAC',x[len(prefix):]) for x in alerts if x.startswith(prefix)])
+            notes.extend(prefix+k+' • '+d for k,d in events if k!='Новый MAC')
+        except Exception:notes.append(prefix+'Не удалось сохранить уведомления')
+    return notes
+
 def network_poll():
+    addresses={}
     try:
         call,devices=firmware(True)
-        alerts,errors=pm.collect(ROOT,cfg,atomic,call,devices)
+        alerts,errors=pm.collect(ROOT,cfg,atomic,call,devices,addresses=addresses)
     except Exception:alerts,errors=[],['Netcraze Cloud']
-    return dict(rows=[],network=True,client_alerts=alerts,note='Показан последний снимок • нет данных '+', '.join(errors) if errors else 'Карта обновлена. Время в истории соответствует опросам на этом ПК.')
+    return dict(rows=[],network=True,client_alerts=alerts,incidents=incident_poll(addresses,alerts),note='Показан последний снимок • нет данных '+', '.join(errors) if errors else 'Карта обновлена. Время в истории соответствует опросам на этом ПК.')
 
 def version_report():
     data=check_versions()
@@ -1213,8 +1289,9 @@ def version_report():
     return dict(rows=rows,note='Сведения облака и индексы Entware могут устареть. Установка не запускалась.')
 
 def diagnose():
+    updates=[[],[]]
     with ThreadPoolExecutor(2) as pool:
-        checks=list(pool.map(report,[0,1]))
+        checks=list(pool.map(report,[0,1],updates))
     try:call,devices=firmware(True)
     except Exception:devices=[]
     for i,(rows,warnings,_) in enumerate(checks):
@@ -1238,8 +1315,13 @@ def diagnose():
             warnings.append('Автокопия не подтверждена')
             rows.append((name,'Автокопия','Нет копии за этот опрос','Проверь SSH и журнал'))
     sec=security_pair(call if devices else None,devices)
-    alerts,errors=pm.collect(ROOT,cfg,atomic,call if devices else None,devices,checks)
-    return dict(checks=checks,security_alerts=sec['security_alerts'],security_note=sec['note'],client_alerts=alerts,network_errors=errors)
+    addresses={}
+    alerts,errors=pm.collect(ROOT,cfg,atomic,call if devices else None,devices,checks,addresses)
+    for i,(rows,_,_) in enumerate(checks):
+        try:address=str(ipaddress.IPv4Address(str(addresses.get(i))))
+        except ValueError:address='Нет данных'
+        rows.append((cfg[i]['model'],'WAN IPv4',address,'Адрес у провайдера'))
+    return dict(checks=checks,incidents=updates[0]+updates[1]+incident_poll(addresses,alerts,checks),security_alerts=sec['security_alerts'],security_note=sec['note'],client_alerts=alerts,network_errors=errors)
 
 
 INSTALL=ROOT/'installation.json'
@@ -1412,7 +1494,7 @@ class App:
         if not ok:record('Не выполнено • '+str(v)[:90])
         if ok and isinstance(v,str) and self.page in (1,7):record(v)
         if self.page==7 and ok:self.list_files()
-        if isinstance(v,dict) and ('rows' in v or 'checks' in v):
+        if isinstance(v,dict) and ('rows' in v or 'checks' in v or 'rule_data' in v):
             v=self.handle_result(v)
         elif isinstance(v,list):
             self.rows=v;self.show(self.page)
@@ -2038,6 +2120,7 @@ class App:
         self.go(lambda:restore(i,f,False))
     def diagnostics(self):
         bar=row(self.body)
+        button(bar,'Уведомления',self.incident_page).pack(side='right')
         button(bar,'Проверить оба',lambda:self.go(diagnose),True).pack(side='left')
         tk.Checkbutton(bar,variable=self.monitor,text='Уведомлять каждые 15 мин при изменениях',bg=BG,activebackground=BG,fg=INK,font=('Segoe UI',10),command=self.toggle).pack(side='left',padx=12)
         self.comparison()
@@ -2070,8 +2153,48 @@ class App:
             if row_id:messagebox.showinfo('Изменение доступа','\n'.join(map(str,self.grid.item(row_id,'values'))))
         self.grid.bind('<Double-1>',detail)
         self.go(local_access_history)
+    def incident_page(self):
+        w=tk.Toplevel(self.w,bg=BG);w.title('RouterPair · Центр уведомлений')
+        w.geometry('960x540');w.transient(self.w);w.grab_set()
+        header=text(w,'Уведомления',16,INK,True);header.pack(anchor='w',padx=18,pady=14)
+        bar=row(w);bar.pack_configure(padx=18)
+        model=ttk.Combobox(bar,state='readonly',width=16,values=['Оба роутера']+[c['model'] for c in cfg]);model.current(0);model.pack(side='left')
+        kind=ttk.Combobox(bar,state='readonly',width=16,values=['Все события','Новый MAC','WAN IPv4','WireGuard','ABVPN','Запасные']);kind.current(0);kind.pack(side='left',padx=8)
+        unread=tk.BooleanVar(master=w)
+        text(w,'За 90 дней на этом ПК. Время соответствует опросам. Двойной щелчок открывает событие.',10,MUTE).pack(anchor='w',padx=18,pady=8)
+        area=frame(w);area.pack(fill='both',expand=True,padx=18,pady=(0,12))
+        table=ttk.Treeview(area,columns=('date','model','kind','msg'),show='headings',selectmode='browse')
+        for key,title,width in zip(table['columns'],['Замечено','Роутер','Категория','Изменение'],[155,115,130,460]):
+            table.heading(key,text=title,anchor='w');table.column(key,width=width,anchor='w')
+        scroll=ttk.Scrollbar(area,command=table.yview);scroll.pack(side='right',fill='y')
+        table.configure(yscrollcommand=scroll.set);table.pack(fill='both',expand=True)
+        table.tag_configure('new',background=PALE,foreground=INK)
+        shown={}
+        def refresh(event=None,mark=()):
+            try:rows=incident_rows(mark)
+            except Exception:
+                header.config(text='Журнал уведомлений недоступен');return
+            table.delete(*table.get_children());shown.clear()
+            for idx,stamp,name,k,msg,seen in rows:
+                if model.current() and name!=model.get() or kind.current() and k!=kind.get() or unread.get() and seen:continue
+                date=time.strftime('%d.%m %H:%M:%S',time.localtime(stamp))
+                shown[str(idx)]=name+' • '+date+'\n'+k+'\n\n'+msg
+                table.insert('','end',iid=str(idx),values=(('' if seen else '● ')+date,name,k,msg),tags=() if seen else ('new',))
+            header.config(text=f'Уведомления   •   новых {sum(not r[-1] for r in rows)}   ·   показано {len(shown)}')
+        def detail(event):
+            idx=table.identify_row(event.y)
+            if idx in shown:
+                messagebox.showinfo('RouterPair',shown[idx],parent=w);refresh(mark=[idx])
+        table.bind('<Double-1>',detail)
+        for choice in (model,kind):choice.bind('<<ComboboxSelected>>',refresh)
+        ttk.Checkbutton(bar,text='Только новые',variable=unread,command=refresh).pack(side='left')
+        button(bar,'Прочитать показанные',lambda:refresh(mark=list(shown))).pack(side='right')
+        button(bar,'Обновить',refresh).pack(side='right',padx=6)
+        refresh()
     def log_page(self):
-        button(row(self.body),'Перечитать',self.load_log).pack(side='left')
+        bar=row(self.body)
+        button(bar,'Перечитать',self.load_log).pack(side='left')
+        button(bar,'Центр уведомлений',self.incident_page,True).pack(side='right')
         self.table(['Локальное время','Событие'],[185,510]);self.load_log()
     def load_log(self):
         self.populate([(s[:19],s[21:]) for s in reversed(EVENTS.read_text('utf8').splitlines())] if EVENTS.exists() else [])
@@ -2120,6 +2243,9 @@ class App:
         if 'revision' in v:
             self.diff_window(v)
             return 'Предпросмотр готов. Настройки не изменены.'
+        changes=v.get('incidents',[])
+        if changes and self.monitor.get() and 'checks' not in v:
+            messagebox.showinfo('RouterPair • Уведомления','\n'.join(changes)[:850])
         new=v.get('client_alerts',[])
         for device in new:record('Новый MAC • '+device)
         if new and (self.monitor.get() or v.get('network')):
@@ -2132,7 +2258,7 @@ class App:
             self.w.bell()
             messagebox.showwarning('Изменения доступа', '\n'.join(alerts[:8])+('\nПодробнее в журнале' if len(alerts)>8 else ''))
         if 'checks' in v:
-            notices=[];results=[]
+            notices=list(changes);results=[]
             for j,(rows,warnings,chain) in enumerate(v['checks']):
                 results+=rows
                 for item in rows:
