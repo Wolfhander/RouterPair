@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.4.0"
+VERSION="3.5.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -530,6 +530,8 @@ def proxy_rows(i,group,probe=False):
     if probe:
         m['api']('/providers/proxies/ABVPN-source/healthcheck')
         ps=proxies(m)
+    try:collect(i,m)
+    except Exception:pass
     groups=sorted(k for k,v in ps.items() if v.get('all') and k!='GLOBAL')
     if group not in groups:group='PROXY'
     g=ps[group];items=[]
@@ -575,6 +577,137 @@ def restore(i,f,write):
         stage(m,current,(archived[0],current[1]),sel,before)
         record(cfg[i]['model']+' • Восстановлены YAML и выбор групп')
         return 'Восстановление проверено. Текущая подписка сохранена.'
+def domain_rule(data,host,action):
+    domain=host.strip().rstrip('.').lower().encode('idna').decode('ascii')
+    check(action in ('DIRECT','PROXY','Удалить') and len(domain)<=253 and
+          re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*',domain)
+          and len(domain.split('.')[-1])<=63,'Укажи домен без пути, протокола и порта')
+    lines=data.decode('utf-8').splitlines(keepends=True)
+    roots=[i for i,l in enumerate(lines) if re.fullmatch(r'rules:\s*(?:#.*)?',l.rstrip())]
+    check(len(roots)==1,'Ожидается один блок rules')
+    start=roots[0]+1
+    end=next((j for j in range(start,len(lines)) if re.match(r'^[^\s#-]',lines[j])),len(lines))
+    rules=[j for j in range(start,end) if lines[j].lstrip().startswith('- ')]
+    check(len(rules)>2 and all('SRC-PORT,' in lines[j] and lines[j].strip().endswith(',DIRECT') and lines[j].strip().startswith('- AND,((') for j in rules[:2]),'Не распознаны первые два правила торрента')
+    target='DOMAIN,'+domain+','
+    hits=[j for j in rules if re.search(r'(?i)\bDOMAIN\s*,\s*'+re.escape(domain)+r'\s*,',lines[j])]
+    check(len(hits)<=1,'Найдено несколько правил для домена')
+    if hits:
+        j=hits[0]
+        check(lines[j].strip().lower() in [('- '+target+k).lower() for k in ('DIRECT','PROXY')],'Сложное правило. Проверь в XKeen UI')
+        if action=='Удалить':del lines[j]
+        else:lines[j]=re.sub(r'(?i)(DIRECT|PROXY)(?=\s*$)',action,lines[j])
+    else:
+        check(action!='Удалить','Нет точного правила DOMAIN')
+        ref=lines[rules[1]]
+        lines.insert(rules[1]+1,re.match(r'[ \t]*',ref)[0]+'- '+target+action+('\r\n' if ref.endswith('\r\n') else '\n'))
+    return ''.join(lines).encode()
+
+def apply_domain(host,action):
+    with (ROOT/'lock').open('a+b') as f:
+        msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+        check(cfg[0]['host']!=cfg[1]['host'] and not (ROOT/'pending').exists(),'Проверь подключения и предыдущие операции')
+        devices=[module(i) for i in range(2)]
+        old=[read(m) for m in devices]
+        choices=[selectors(proxies(m)) for m in devices]
+        def nc(y):return rewrite(y,cfg[0]['torrent'],cfg[1]['torrent'])
+        check(nc(old[0][0])==old[1][0] and choices[0]==choices[1],'Сначала сравни и синхронизируй настройки')
+        check(choices[0].get('PROXY') and old[0][0].count(b'external-controller: 127.0.0.1:9090')==1,'Проверь PROXY и локальный API')
+        y=domain_rule(old[0][0],host,action)
+        if y==old[0][0]:return 'Правило уже действует на обоих устройствах'
+        new=[(y,old[0][1]),(nc(y),old[1][1])]
+        for i in range(2):save(('KN','NC')[i],old[i],choices[i])
+        for i,m in enumerate(devices):
+            try:
+                check(read(m)==old[i] and selectors(proxies(m))==choices[i],'Изменения во время проверки')
+                stage(m,old[i],new[i],choices[i],choices[i])
+            except Exception:
+                raise Stop(('Основной уже изменён. ' if i else '')+'Через 3 минуты сравни настройки. Копии сохранены.')
+        check(all(read(m)==new[i] and selectors(proxies(m))==choices[i] for i,m in enumerate(devices)),'Проверь итоговое сравнение')
+        return 'Правило проверено на обоих роутерах. Адреса торрента сохранены.'
+
+def recovery_script(path):
+    from pathlib import PurePosixPath as P
+    with path.open('rb') as src:sha=hashlib.file_digest(src,'sha256').hexdigest()
+    check(path.with_suffix('.sha256').read_text('ascii').split()==[sha,path.name],'Контрольная сумма не совпадает')
+    check(re.fullmatch(r'\d{8}-\d{6}\.tar',path.name),'Ожидается архив Entware MCP')
+    names={};size=0
+    with tarfile.open(path,'r:') as t:
+        for item in t:
+            p=P(item.name)
+            check(not p.is_absolute() and '..' not in p.parts and p not in names and
+                  (item.isdir() or item.isfile() or item.issym()),'Небезопасный путь или тип файла')
+            names[p]=item
+            size+=item.size
+    for p in names:
+        check(all(parent not in names or names[parent].isdir() for parent in p.parents),'Путь через ссылку')
+    for name in ['etc/mihomo/config.yaml','etc/init.d/rc.unslung','etc/dropbear/dropbear_ed25519_host_key','etc/dropbear/authorized_keys','etc/init.d/S05xkeen','etc/init.d/S99xkeen-ui','etc/abvpn/update.sh','var/spool/cron/crontabs/root']:
+        obj=names.get(P(name))
+        check(obj and obj.isfile() and obj.size,'Неполная копия Entware')
+    return r'''#!/bin/bash
+set -euo pipefail
+[[ "$EUID" == 0 && $# == 1 && -d "$1" ]] || { echo "sudo bash $0 /mnt/usb"; exit 1; }
+dst=$(realpath -e -- "$1")
+cd -- "$(dirname -- "$0")"
+archive="$PWD/ARCHIVE"
+[[ "$dst" == /mnt/* || "$dst" == /media/* || "$dst" == /run/media/* ]] || exit 2
+[[ "$(findmnt -rn -M "$dst" -o FSTYPE)" == ext4 ]] || exit 3
+dev=$(findmnt -rn -M "$dst" -o SOURCE)
+[[ -b "$dev" && "$(lsblk -dnro TYPE "$dev")" == part ]] || exit 4
+[[ "$(lsblk -sno TRAN "$dev")" == *usb* ]] || exit 5
+[[ "$(stat -c %d "$dst")" != "$(stat -c %d /)" ]] || exit 6
+[[ "$(findmnt -Rrn -M "$dst" | wc -l)" == 1 ]] || exit 7
+echo "DIGEST  ARCHIVE" | sha256sum -c -
+[[ $(df -B1 --output=avail "$dst" | tail -1) -gt REQUIRED ]] || exit 8
+echo "Restore ROLE to $dev ($dst). Type RESTORE to continue"
+read -r answer
+[[ "$answer" == RESTORE ]] || exit 9
+cd -- "$dst"
+[[ "$(findmnt -rn -M "$dst" -o SOURCE)" == "$dev" ]] || exit 10
+files=$(find . -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)
+[[ -z "$files" ]] || { echo 'Not empty'; exit 11; }
+tar --numeric-owner --same-permissions --extract --file="$archive"
+sync
+test -x etc/init.d/rc.unslung && test -s etc/mihomo/config.yaml || exit 12
+echo 'Entware restored. Unmount USB before disconnecting.'
+'''.replace('ARCHIVE',path.name).replace('DIGEST',sha).replace('REQUIRED',str(size+64*1024**2)).replace('ROLE',path.parent.name.upper())
+
+def export_recovery(role):
+    base=D/'RouterPair-private'/role
+    archives=sorted(base.glob('????????-??????.tar'))
+    check(archives,'Не найден архив /opt от MCP для '+role.upper())
+    path=archives[-1]
+    script=recovery_script(path)
+    out=base/('restore-'+role+'-'+path.stem+'.sh')
+    atomic(out,script.encode())
+    os.startfile(str(base))
+    return 'Проверен '+path.name+' • Рядом создан '+out.name+'. Выполнение только в Linux.'
+
+def observations(i,items=(),days=1):
+    import sqlite3
+    now=int(time.time())
+    from contextlib import closing
+    with closing(sqlite3.connect(ROOT/'availability.db',timeout=6)) as db,db:
+        db.execute('CREATE TABLE IF NOT EXISTS samples(router TEXT,node TEXT,stamp INTEGER,ms INTEGER,PRIMARY KEY(router,node,stamp))')
+        key=h((cfg[i]['model']+'|'+cfg[i]['host']).encode())
+        batch=[]
+        for p in items:
+            name=p.get('name','')
+            if not name or len(name)>85 or re.search(r'[\x00-\x1f@/?=]|[a-zA-Z0-9_-]{30,}',name):continue
+            for v in (p.get('history') or [])[-10:]:
+                try:ts=int(datetime.datetime.fromisoformat(v['time'].replace('Z','+00:00')).timestamp())
+                except (KeyError,ValueError,TypeError,OverflowError,OSError):continue
+                if now-30*86400<=ts<=now+120 and type(v.get('delay'))==int and 0<=v['delay']<1000000:
+                    batch.append((key,name,ts,v['delay']))
+        db.executemany('INSERT OR IGNORE INTO samples VALUES(?,?,?,?)',batch)
+        db.execute('DELETE FROM samples WHERE stamp<?',(now-30*86400,))
+        return [(n,str(cnt),f'{100*ok/cnt:.1f}%',str(round(avg))+' мс' if avg else '—',time.strftime('%d.%m %H:%M',time.localtime(last))) for n,cnt,ok,avg,last in db.execute('SELECT node,count(*),sum(ms>0),avg(nullif(ms,0)),max(stamp) FROM samples WHERE router=? AND stamp>=? GROUP BY node ORDER BY node',(key,now-days*86400))]
+
+def collect(i,m):
+    data=m['api']('/providers/proxies/ABVPN-source')
+    check(data.get('proxies'),'Нет узлов ABVPN')
+    observations(i,data['proxies'])
+
 def report(i):
     name=cfg[i]['model'];rows=[];warnings=[];chain=''
     try:
@@ -587,6 +720,7 @@ if dmesg >/dev/null 2>&1; then dmesg | grep -Eic 'USB disconnect|I/O error|EXT4-
 date +%s
 stat -c %Y providers/abvpn.yaml 2>/dev/null || date -r providers/abvpn.yaml +%s 2>/dev/null || echo 0
 if test -f /opt/etc/abvpn/run-history.log; then tail -24 /opt/etc/abvpn/run-history.log; fi
+ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $1=="inet" {split($2,a,"/");print "WG " a[1]}'
 """,timeout=15).decode().splitlines()
         free=int(raw[0])//1024
         if free<70:warnings.append('Мало места на /opt')
@@ -613,10 +747,29 @@ if test -f /opt/etc/abvpn/run-history.log; then tail -24 /opt/etc/abvpn/run-hist
         if not attempts:rows.append((name,'Запуск ABVPN №1','Нет записей','Ожидается запуск'))
         if latest is not None and latest!='0':warnings.append('Последнее обновление ABVPN завершилось ошибкой')
         check(m['api']('/version').get('version'),'Нет ответа ядра')
+        rows.append((name,'Mihomo','Работает','Локальный API'))
+        if i:
+            wg='WG '+cfg[i]['host'] in raw
+            rows.append((name,'Путь к ведомому','SSH доступен','Через адрес WireGuard' if wg else 'Адрес WG не подтверждён'))
+            if not wg and urllib.parse.urlsplit(cfg[i]['panel']).hostname and '.netcraze.pro' in cfg[i]['panel']:
+                warnings.append('Не удалось подтвердить адрес WireGuard')
     except Exception:
-        warnings.append('Проверь SSH, USB и Mihomo')
+        if rows:warnings.append('Проверь Mihomo и локальный API')
+        else:
+            warnings.append('Нет доступа к Entware. Проверь SSH и USB'+(', а также WireGuard' if i else ''))
+        if i:
+            try:
+                address=ipaddress.IPv4Address(cfg[i]['host'])
+                check(address.is_private and not address.is_loopback,'Нужен частный адрес')
+                with socket.create_connection((str(address),443),timeout=4):pass
+                rows.append((name,'Путь к ведомому','TCP 443 доступен','Проверь USB, SSH и ключи'))
+            except Exception:
+                rows.append((name,'Путь к ведомому','Нет ответа','Проверь WireGuard и SSH'))
+                warnings.append('Ведомый не отвечает по SSH и TCP 443')
         rows.append((name,'Entware','Нет данных','Проверь VPN и ключи'))
         return rows,warnings,chain
+    try:collect(i,m)
+    except Exception:warnings.append('Не удалось записать историю ABVPN')
     try:
         ps=proxies(m);chain=route_chain(ps)
         rows.append((name,'Маршрут PROXY',chain.split(' → ')[-1],ps['PROXY'].get('now','—')))
@@ -750,7 +903,7 @@ class App:
     def __init__(self,w):
         set_icon(w)
         self.w=w;self.busy=False;self.q=queue.Queue();self.rows=None;self.page=0
-        self.last={};self.nextcheck=time.monotonic()+900
+        self.last={};self.nextcheck=time.monotonic()+30
         self.monitor=tk.BooleanVar(value=(ROOT/'notify.json').read_bytes()==b'true' if (ROOT/'notify.json').exists() else True)
         w.after(10000,self.watch)
         w.tk.call('tk','scaling',min(1.42,w.tk.call('tk','scaling')))
@@ -780,7 +933,7 @@ class App:
         else:self.w.destroy()
     def go(self,fn):
         if self.busy:return
-        for attr in ('which','group'):
+        for attr in ('which','group','period'):
             c=getattr(self,attr,None)
             if c is not None and c.winfo_exists():c.configure(state='disabled')
         self.busy=True;self.msg.config(text='Выполняется проверка…',fg=TEAL)
@@ -792,7 +945,7 @@ class App:
         self.w.after(120,self.tick)
         if self.q.empty():return
         ok,v=self.q.get();self.busy=False
-        for attr in ('which','group'):
+        for attr in ('which','group','period'):
             c=getattr(self,attr,None)
             if c is not None and c.winfo_exists():c.configure(state='readonly')
         if not ok:record('Не выполнено • '+str(v)[:90])
@@ -822,6 +975,9 @@ class App:
         head=row(self.body)
         text(head,['Мои роутеры','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал'][i],21,INK,True).pack(side='left')
         if i==0:button(head,'Обновить данные',lambda:self.go(check_versions),True).pack(side='right')
+        if i==1:button(head,'Правило домена',self.rule_dialog,True).pack(side='right')
+        if i==5:button(head,'История за 30 дней',self.stats_page).pack(side='right')
+        if i==7:button(head,'Восстановление USB',self.recovery_dialog).pack(side='right')
         text(self.body,['Состояние устройств и быстрый доступ к панелям','Основной  →  Ведомый     /     Только по команде','Данные хранятся на этом ПК. Подсказки доступны по кнопке «?»','Версии программы и компонентов роутеров','Показания Netcraze Cloud. Температура относится к радиомодулям.','Статус по данным Mihomo. Ручной выбор доступен в группах Selector.','Клиенты двух сетей по данным Netcraze Cloud','Только локальные копии RouterPair. При восстановлении подписка не меняется.','Контроль SSH, USB и прокси, пока программа открыта.','Последние 400 событий программы на этом ПК'][i],10,MUTE).pack(anchor='w',pady=(4,20))
         [self.dashboard,self.sync,self.settings,self.updates,lambda:self.cloud_page(4),self.proxy_page,lambda:self.cloud_page(6),self.backup_page,self.diagnostics,self.log_page][i]()
     def columns(self):
@@ -901,6 +1057,44 @@ class App:
         text(a,desc,10,MUTE,wraplength=475,justify='left').pack(anchor='w',pady=(4,0))
     def confirm(self,fn,prompt):
         if not self.busy and messagebox.askyesno('RouterPair',prompt,default='no'):self.go(fn)
+    def recovery_dialog(self):
+        i=self.which.current()
+        role=('kn','nc')[i]
+        self.confirm(lambda:export_recovery(role),'Последний локальный архив MCP '+role.upper()+' / '+cfg[i]['model']+'. Проверь соответствие модели. Проверить SHA-256 и создать рядом Linux-скрипт?\n\nСкопируй .tar и .sh в закрытую папку Linux. Архив содержит ключи! Подключи пустой раздел ext4 на новой флешке, затем sudo bash имя.sh /mnt/usb (укажи точку монтирования). Форматирования и записи на роутер сейчас не будет.')
+    def stats_page(self):
+        if self.busy:return
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Прокси',lambda:self.show(5)).pack(side='right')
+        self.select_device(bar,self.stats_refresh)
+        self.period=ttk.Combobox(bar,state='readonly',width=14,values=['24 часа','7 дней','30 дней'])
+        self.period.current(2);self.period.pack(side='left',ipady=4)
+        self.period.bind('<<ComboboxSelected>>',lambda e:self.stats_refresh())
+        button(bar,'Обновить',self.stats_refresh,True).pack(side='left',padx=8)
+        text(self.body,'ABVPN  •  Только наблюдения с этого ПК. Пропущенные проверки не считаются сбоями.',10,MUTE).pack(anchor='w',pady=12)
+        self.table(['Сервер','Замеры','Успешно','Среднее','Последний'],[270,80,96,95,120])
+        self.stats_refresh()
+    def stats_refresh(self):
+        i=self.which.current();days=(1,7,30)[self.period.current()]
+        def load_stats():
+            note='Средняя задержка по успешным проверкам'
+            try:collect(i,module(i))
+            except Exception:note='Свежих данных нет. Показана локальная история.'
+            return dict(rows=observations(i,days=days),note=note)
+        self.go(load_stats)
+    def rule_dialog(self):
+        if self.busy:return
+        w=tk.Toplevel(self.w);w.title('Правило для двух роутеров');w.transient(self.w);w.grab_set()
+        tk.Label(w,text='Точный домен без https:// и пути. Поддомены не включаются.').pack(padx=22,pady=14)
+        host=ttk.Entry(w,width=48);host.pack();host.focus_set()
+        choice=ttk.Combobox(w,state='readonly',values=['DIRECT','PROXY','Удалить'])
+        choice.current(0);choice.pack(pady=12)
+        def submit():
+            value=host.get().strip();action=choice.get()
+            if not value:return
+            w.destroy()
+            self.confirm(lambda:apply_domain(value,action),value+'  →  '+action+'\nСохранить копии и применить сначала на основном, затем на ведомом? Возможен перерыв прокси. При сбое второго первый сохранит изменение.')
+        button(w,'Проверить и применить',submit,True).pack(pady=14)
     def sync(self):
         self.action('Сравнение','Проверить YAML и выбранные группы без записи.','Сравнить',lambda:self.go(lambda:mirror(True)))
         self.action('Перенос настроек','Правила и порядок из основного YAML заменят настройки ведомого. IP торрента и файл поставщика останутся местными.','Сохранить на ведомом',lambda:self.confirm(lambda:mirror(False),'Сохранить копии и применить конфигурацию на ведомом? Возможен перерыв связи.'),True)
@@ -1024,7 +1218,7 @@ class App:
         self.msg.config(text='Наблюдение работает, пока открыто приложение.' if self.monitor.get() else 'Наблюдение выключено.')
     def watch(self):
         self.w.after(10000,self.watch)
-        if self.monitor.get() and not self.busy and time.monotonic()>=self.nextcheck and PROFILE.exists():
+        if self.monitor.get() and not self.busy and not self.w.grab_current() and time.monotonic()>=self.nextcheck and PROFILE.exists():
             self.nextcheck=time.monotonic()+900;self.go(diagnose)
     def log_page(self):
         button(row(self.body),'Перечитать',self.load_log).pack(side='left')
@@ -1074,6 +1268,7 @@ if __name__=='__main__':
         app=App(root)
         app.go=lambda fn:None
         for page in range(10):app.show(page);root.update_idletasks()
+        app.show(5);app.stats_page();root.update_idletasks()
         root.destroy()
     else:
         App(root);root.mainloop()
