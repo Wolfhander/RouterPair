@@ -5,7 +5,7 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.7.0"
+VERSION="3.8.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -874,6 +874,130 @@ def tunnel_state(data):
     check(peer.get('online') is True and type(age)==int and age>=0,'Нет показаний')
     return ('В сети',f'Обмен ключами • {age} с назад','' if age<=300 else 'WireGuard0 • обмен ключами старше 5 минут')
 
+def security_config(body):
+    lines=body.replace('\r','').splitlines()
+    check('service http' in lines or 'no service http' in lines,'Неполная конфигурация')
+    levels={'private':'Частная сеть','public':'Публичный','public ssl':'Публичный HTTPS','protected':'Защищённая сеть'}
+    result={}
+    def field(prefix,values):
+        return next((values[l[len(prefix):]] for l in lines if l.startswith(prefix) and l[len(prefix):] in values),'Не указано')
+    result['Веб-панель']=field('ip http security-level ',levels)
+    for label,block in [('WebDAV','ip http webdav'),('Telnet','ip telnet'),('FTP','ip ftp')]:
+        level='Не указано'
+        if block in lines:
+            for line in lines[lines.index(block)+1:]:
+                if not line.startswith((' ','\t')):break
+                if line.strip().startswith('security-level '):
+                    level=levels.get(line.strip()[15:],'Не указано')
+        result[label]=level
+    for key,cmd in [('Служба Telnet','service telnet'),('Служба FTP','service ftp'),('UPnP','service upnp'),('Блокировка входа','ip http lockout-policy enable')]:
+        result[key]='Включено' if cmd in lines else 'Не отмечено'
+    for key,prefix in [('HTTP','ip http port '),('HTTPS','ip http ssl port ')]:
+        result[key]=next((l[len(prefix):] for l in lines if l.startswith(prefix) and re.fullmatch(r'[0-9]{1,5}',l[len(prefix):])),'По умолчанию')
+    for label,prefixes in [('Пробросы вручную',('ip static ',)),('Правила доступа',('access-list ','permit ','deny ','ip access-group ','ipv6 access-group '))]:
+        rules=[l.strip() for l in lines if l.strip().startswith(prefixes)]
+        result[label]=str(len(rules))+' • '+h('\n'.join(rules).encode())[:8] if rules else 'Нет записей'
+    return result
+
+def mapping_list(data):
+    check(isinstance(data,dict) and ('entry' in data or set(data)=={'prompt'}),'Нет ответа UPnP')
+    entries=data.get('entry',[])
+    if isinstance(entries,dict):entries=[entries] if 'port' in entries else list(entries.values())
+    ports=set()
+    for item in entries:
+        proto=str(item['protocol']).upper()
+        check(proto in ('TCP','UDP'),'Протокол UPnP')
+        port=int(item['port']);target=int(item.get('to-port',port))
+        check(0<port<=65535 and 0<target<=65535,'Порт UPnP')
+        addr=str(ipaddress.ip_address(item['to-address']))
+        ports.add(f'{proto} {port} → {addr}:{target}')
+    return sorted(ports)
+
+def security_delta(old,new):
+    if not old:return []
+    events=[]
+    for key,value in new.items():
+        if key not in old or old[key]==value:continue
+        if isinstance(value,list):
+            events.extend((key,'—',x) for x in sorted(set(value)-set(old[key])))
+            events.extend((key,x,'—') for x in sorted(set(old[key])-set(value)))
+        else:events.append((key,old[key],value))
+    return events
+
+def security_file(device):
+    return ROOT/('access-'+h(device['cid'].encode())+'.json')
+
+def security_index(i):
+    return ROOT/('last-access-'+h((cfg[i]['model']+'|'+cfg[i]['host']).encode()))
+
+def local_access_history():
+    rows=[]
+    for i,c in enumerate(cfg):
+        index=security_index(i)
+        if not index.exists():continue
+        filename=index.read_text('ascii')
+        check(re.fullmatch(r'access-[a-f0-9]{64}\.json',filename),'Проверь индекс безопасности')
+        events=json.loads((ROOT/filename).read_text('utf8'))['events']
+        rows.extend((stamp,c['model'],key,was,now) for stamp,key,was,now in events)
+    rows.sort(reverse=True)
+    return dict(rows=rows,note='Локальный журнал • '+str(len(rows)) if rows else 'Изменений пока нет. Для создания снимка открой «Безопасность».')
+
+def security_scan(call,device,i):
+    path=security_file(device)
+    history=json.loads(path.read_text('utf8')) if path.exists() else {}
+    old=history.get('last',{})
+    now={};errors=[]
+    def show(cmd,index):
+        return call('cli_show',dict(cid=device['cid'],command='show '+cmd),70+i*10+index)['router_response']['parse']
+    try:
+        body=call('get_device_config',dict(cid=device['cid'],config='running'),70+i*10)['body']
+        now.update(security_config(body))
+    except Exception:errors.append('Настройки доступа')
+    try:now['UPnP IPv4']=mapping_list(show('upnp redirect',1))
+    except Exception:errors.append('UPnP IPv4')
+    try:
+        data=show('upnp pinhole',2)
+        check('entry' in data or set(data)=={'prompt'},'Нет данных IPv6')
+        entries=data.get('entry',[])
+        if isinstance(entries,dict):entries=[entries] if 'protocol' in entries else list(entries.values())
+        now['UPnP IPv6']=sorted('Правило '+h(json.dumps({k:v for k,v in e.items() if k not in ('description','index','bytes','packets','lifetime','expires','timeout')},sort_keys=True).encode())[:12] for e in entries)
+    except Exception:errors.append('UPnP IPv6')
+    changes=security_delta(old,now)
+    stamp=time.strftime('%Y-%m-%d %H:%M:%S')
+    events=[[stamp,*change] for change in changes]+history.get('events',[])
+    if now:
+        atomic(path,json.dumps(dict(last=old|now,events=events[:400],stamp=stamp),ensure_ascii=False).encode())
+        atomic(security_index(i),path.name.encode())
+    rows=[];name=cfg[i]['model']
+    for k,v in now.items():
+        if isinstance(v,list):
+            rows.append((name,k,str(len(v))+' правил',''))
+            for item in v:rows.append((name,k+' • правило',item,''))
+        else:rows.append((name,k,v,''))
+    for key in errors:rows.append((name,key,'Нет данных','Снимок сохранён без замены этих данных'))
+    return rows,changes,errors,events[:400]
+
+def security_pair(call=None,devices=None):
+    if devices is None:
+        try:call,devices=firmware(True)
+        except Exception:devices=[]
+    result=[];alerts=[];missing=[]
+    for i,c in enumerate(cfg):
+        name=c['model']
+        try:
+            device,=[d for d in devices if d.get('hw_id')==name]
+            rows,changes,errors,events=security_scan(call,device,i)
+            if errors:missing.append(name)
+            result.extend(rows)
+            for key,was,now in changes:
+                msg=f'{name} • {key} • {was} → {now}'
+                record(msg)
+                if now!='—':alerts.append(msg)
+        except Exception:
+            missing.append(name)
+            result.append((name,'Netcraze Cloud','Нет данных','Проверь подключение'))
+    return dict(rows=result,security_alerts=alerts,note=('Нет полных данных • '+', '.join(missing)) if missing else 'Проверено '+time.strftime('%H:%M')+' • Показаны настройки, доступность из интернета не проверялась')
+
 def diagnose():
     with ThreadPoolExecutor(2) as pool:
         checks=list(pool.map(report,[0,1]))
@@ -899,7 +1023,8 @@ def diagnose():
         except Exception:
             warnings.append('Автокопия не подтверждена')
             rows.append((name,'Автокопия','Нет копии за этот опрос','Проверь SSH и журнал'))
-    return dict(checks=checks)
+    sec=security_pair(call if devices else None,devices)
+    return dict(checks=checks,security_alerts=sec['security_alerts'],security_note=sec['note'])
 
 
 INSTALL=ROOT/'installation.json'
@@ -1032,11 +1157,11 @@ class App:
         logo(brand).pack(side='left');text(brand,'RouterPair',15,WHITE,True).pack(side='left')
         text(rail,'УПРАВЛЕНИЕ',8,'#94aec1',True).pack(anchor='w',padx=24,pady=8)
         self.nav=[]
-        labels=['Обзор','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал']
+        labels=['Обзор','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал','Безопасность']
         self.nav=[None]*len(labels)
-        for i in [0,4,5,6,1,7,8,9,2,3]:
+        for i in [0,4,5,6,1,7,8,10,9,2,3]:
             label=labels[i]
-            b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=7,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground=WHITE,cursor='hand2')
+            b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=5,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground=WHITE,cursor='hand2')
             b.pack(fill='x',padx=12,pady=3);self.nav[i]=b
         text(rail,'RouterPair   /   '+VERSION,9,'#a5bac8').pack(side='bottom',pady=24)
         self.msg=text(w,'',10,MUTE,wraplength=730,justify='left',height=3);self.msg.pack(side='bottom',fill='x',padx=30,pady=6)
@@ -1087,17 +1212,18 @@ class App:
     def show(self,i):
         if self.busy:return
         self.page=i
+        self.access_history=False
         self.msg.config(text='')
         for n,b in enumerate(self.nav):b.config(bg='#22485a' if n==i else NAV,fg='#63e4c1' if n==i else '#d3e2ef')
         for c in self.body.winfo_children():c.destroy()
         head=row(self.body)
-        text(head,['Мои роутеры','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал'][i],21,INK,True).pack(side='left')
+        text(head,['Мои роутеры','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал','Безопасность'][i],21,INK,True).pack(side='left')
         if i==0:button(head,'Обновить данные',lambda:self.go(check_versions),True).pack(side='right')
         if i==1:button(head,'Правило домена',self.rule_dialog,True).pack(side='right')
         if i==5:button(head,'История за 30 дней',self.stats_page).pack(side='right')
         if i==7:button(head,'Восстановление USB',self.recovery_dialog).pack(side='right')
-        text(self.body,['Состояние устройств и быстрый доступ к панелям','Основной  →  Ведомый     /     Только по команде','Данные хранятся на этом ПК. Подсказки доступны по кнопке «?»','Версии программы и компонентов роутеров','Показания Netcraze Cloud. Температура относится к радиомодулям.','Статус по данным Mihomo. Ручной выбор доступен в группах Selector.','Клиенты двух сетей по данным Netcraze Cloud','Только локальные копии RouterPair. При восстановлении подписка не меняется.','Контроль SSH, USB и прокси, пока программа открыта.','Последние 400 событий программы на этом ПК'][i],10,MUTE).pack(anchor='w',pady=(4,20))
-        [self.dashboard,self.sync,self.settings,self.updates,lambda:self.cloud_page(4),self.proxy_page,lambda:self.cloud_page(6),self.backup_page,self.diagnostics,self.log_page][i]()
+        text(self.body,['Состояние устройств и быстрый доступ к панелям','Основной  →  Ведомый     /     Только по команде','Данные хранятся на этом ПК. Подсказки доступны по кнопке «?»','Версии программы и компонентов роутеров','Показания Netcraze Cloud. Температура относится к радиомодулям.','Статус по данным Mihomo. Ручной выбор доступен в группах Selector.','Клиенты двух сетей по данным Netcraze Cloud','Только локальные копии RouterPair. При восстановлении подписка не меняется.','Контроль SSH, USB и прокси, пока программа открыта.','Последние 400 событий программы на этом ПК','Сравнение уровней доступа и правил. Двойной щелчок открывает подробности.'][i],10,MUTE).pack(anchor='w',pady=(4,20))
+        [self.dashboard,self.sync,self.settings,self.updates,lambda:self.cloud_page(4),self.proxy_page,lambda:self.cloud_page(6),self.backup_page,self.diagnostics,self.log_page,self.security_page][i]()
     def columns(self):
         g=frame(self.body,BG);g.pack(fill='x')
         for i in [0,1]:
@@ -1369,12 +1495,36 @@ class App:
         self.w.after(10000,self.watch)
         if self.monitor.get() and not self.busy and not self.w.grab_current() and time.monotonic()>=self.nextcheck and PROFILE.exists():
             self.nextcheck=time.monotonic()+900;self.go(diagnose)
+    def security_page(self):
+        bar=row(self.body)
+        button(bar,'Обновить',lambda:self.go(security_pair),True).pack(side='left')
+        button(bar,'История изменений',self.security_history).pack(side='left',padx=8)
+        text(bar,'Первый снимок принимается за исходный',9,MUTE).pack(side='right')
+        self.comparison()
+        self.go(security_pair)
+    def security_history(self):
+        if self.busy:return
+        self.access_history=True
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Безопасность',lambda:self.show(10)).pack(side='left')
+        text(bar,'Изменения доступа  •  время обнаружения на ПК',11,INK,True).pack(side='left',padx=12)
+        self.table(['Время','Роутер','Параметр','Было','Стало'],[146,82,125,170,170])
+        def detail(event):
+            row_id=self.grid.identify_row(event.y)
+            if row_id:messagebox.showinfo('Изменение доступа','\n'.join(map(str,self.grid.item(row_id,'values'))))
+        self.grid.bind('<Double-1>',detail)
+        self.go(local_access_history)
     def log_page(self):
         button(row(self.body),'Перечитать',self.load_log).pack(side='left')
         self.table(['Локальное время','Событие'],[185,510]);self.load_log()
     def load_log(self):
         self.populate([(s[:19],s[21:]) for s in reversed(EVENTS.read_text('utf8').splitlines())] if EVENTS.exists() else [])
     def handle_result(self,v):
+        alerts=v.get('security_alerts',[])
+        if alerts and self.monitor.get():
+            self.w.bell()
+            messagebox.showwarning('Изменения доступа', '\n'.join(alerts[:8])+('\nПодробнее в журнале' if len(alerts)>8 else ''))
         if 'checks' in v:
             notices=[];results=[]
             for j,(rows,warnings,chain) in enumerate(v['checks']):
@@ -1396,12 +1546,13 @@ class App:
             if self.page==9:self.load_log()
             if self.monitor.get() and notices:
                 self.w.bell();messagebox.showwarning('RouterPair', '\n'.join(notices))
+            if v.get('security_note','').startswith('Нет полных'):return 'Безопасность • '+v['security_note']
             return 'Диагностика • '+time.strftime('%H:%M')+' · предупреждений '+str(sum(len(x[1]) for x in v['checks']))
         if 'groups' in v:
             self.group.configure(values=v['groups']);self.group.set(v['group'])
             self.bound=(self.which.current(),v['group']);self.manual=v['manual']
             self.targets=[r[1] for r in v['rows']]
-        if self.page==4:self.display_pair(v['rows'])
+        if self.page in (4,10) and not getattr(self,'access_history',False):self.display_pair(v['rows'])
         else:self.populate(v['rows'])
         return v.get('note','Строк получено • '+str(len(v['rows'])))
 
@@ -1416,7 +1567,8 @@ if __name__=='__main__':
         PROFILE=ROOT/'no-profile-test'
         app=App(root)
         app.go=lambda fn:None
-        for page in range(10):app.show(page);root.update_idletasks()
+        for page in range(11):app.show(page);root.update_idletasks()
+        app.security_history();root.update_idletasks()
         app.show(5);app.roster_page();app.show(5);app.stats_page();root.update_idletasks()
         root.destroy()
     else:
