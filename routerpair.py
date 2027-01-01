@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.9.0"
+VERSION="3.9.1"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -1021,6 +1021,16 @@ def version_report():
             title=call('get_device',{'cid':dev['cid']},90+i).get('update_title') or 'Нет объявления в облаке'
         except Exception:title='Облако недоступно'
         rows.append((name,'Прошивка',data[i][0],title))
+        try:
+            controller,=[x for x in devices if x.get('hw_id')==name]
+            mesh=call('get_router_state',dict(cid=controller['cid'],sections=['mesh']),95+i)['sections']['mesh']['summary']
+            counts={}
+            for m,(v,note) in zip(mesh['members'],pm.mesh_versions(call,mesh,2000+i*1000)):
+                model=str(m.get('model') or 'Mesh')[:48]
+                counts[model]=counts.get(model,0)+1
+                label=model if counts[model]==1 else f'{model} №{counts[model]}'
+                rows.append((name,label,v,note+'  '+str(m.get('ip') or '')))
+        except Exception:rows.append((name,'Mesh','Нет данных','Ошибка опроса'))
         for key,j in [('XKeen',4),('XKeen UI',1),('Mihomo',2)]:rows.append((name,key,data[i][j],''))
         try:
             raw=ssh(module(i),'opkg list-upgradable',timeout=18).decode().splitlines()
@@ -1509,15 +1519,19 @@ class App:
             count=sum(v['on'] for v in hosts.values())
             box=frame(self.mapbox)
             box.pack(side='left',fill='both',expand=True,padx=4)
-            text(box,c['model']+'   •   '+str(count)+' в сети',12,TEAL,True).pack(anchor='w',padx=10,pady=5)
+            text(box,c['model']+'   •   '+(str(count)+' в сети' if db.get('stamp') else 'Нет снимка'),12,TEAL,True).pack(anchor='w',padx=10,pady=5)
             text(box,'Опрос '+pm.clock(db.get('stamp')),9,MUTE).pack(anchor='w',padx=10)
             tree=ttk.Treeview(box,show='tree',height=10,selectmode='browse')
             scroll=ttk.Scrollbar(box,command=tree.yview)
             tree.configure(yscrollcommand=scroll.set)
             scroll.pack(side='right',fill='y');tree.pack(fill='both',expand=True)
             root=tree.insert('','end',text=c['model']+'   '+c['host'],open=True)
-            for model,ip,online,stations in db.get('mesh',[]):
-                tree.insert(root,'end',text=f'{model}   {ip}   '+('в сети' if online else 'нет связи'))
+            versions=db.get('mesh_versions',[])
+            for j,(model,ip,online,stations) in enumerate(db.get('mesh',[])):
+                node=tree.insert(root,'end',text=f'{model}   {ip}   '+('в сети' if online else 'нет связи'),open=True)
+                v,note=versions[j] if j<len(versions) else ('Обновите карту','')
+                tree.insert(node,'end',text='Прошивка  '+v+('  •  '+note if note else ''))
+            if not db.get('stamp'):continue
             for active in (True,False):
                 group=tree.insert(root,'end',text=('Клиенты сети' if active else 'Не в сети')+'  •  '+str(count if active else len(hosts)-count),open=active)
                 for mac,v in sorted(hosts.items(),key=lambda x:x[1]['name'].lower()):
