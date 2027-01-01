@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.10.0"
+VERSION="3.11.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -459,20 +459,38 @@ def download(a):
     check(len(b)==a['size']<=100_000_000 and b[:2]==b'MZ' and 'sha256:'+h(b)==a['digest'],'Не совпадает SHA-256 или размер обновления')
     atomic(f,b)
     return f
-def text(p,s,size=10,color=INK,bold=False,**kw):
+DARK=False
+def theme(w,dark):
+    global DARK,INK,MUTE,BG,TEAL,PALE,WHITE
+    DARK=dark
+    INK,MUTE,BG,TEAL,PALE,WHITE=(
+        ('#edf6ff','#b4c7d9','#101923','#61dfc7','#173c42','#1b2938') if dark else
+        ('#142f42','#536e80','#f1f5f8','#007969','#e2f5ee','#ffffff'))
+    st=ttk.Style(w)
+    st.theme_use('clam')
+    st.configure('.',foreground=INK,background=WHITE,fieldbackground=BG,arrowcolor=INK,
+                 insertcolor=INK,bordercolor=MUTE,lightcolor=WHITE,darkcolor=BG)
+    st.map('TCombobox',fieldbackground=[('readonly',BG)],foreground=[('readonly',INK)])
+    st.map('Treeview.Heading',background=[('active',PALE)])
+    w.option_add('*TCombobox*Listbox.background',WHITE)
+    w.option_add('*TCombobox*Listbox.foreground',INK)
+    w.configure(bg=BG)
+
+def text(p,s,size=10,color=None,bold=False,**kw):
+    color=color or INK
     return tk.Label(p,text=s,bg=p['bg'],fg=color,font=('Segoe UI',size,'bold' if bold else 'normal'),anchor='w',**kw)
 def button(p,s,fn,primary=False,mini=False):
-    bg=TEAL if primary else '#eaf0f5';hover='#006259' if primary else '#dae6ef'
-    b=tk.Button(p,text=s,command=fn,bg=bg,fg=WHITE if primary else INK,activebackground=hover,activeforeground=WHITE if primary else INK,relief='flat',bd=0,padx=7 if mini else 14,pady=4 if mini else 8,cursor='hand2',font=('Segoe UI',9,'bold'))
+    bg='#007969' if primary else ('#2a4156' if DARK else '#eaf0f5');hover='#006259' if primary else ('#38566e' if DARK else '#dae6ef')
+    b=tk.Button(p,text=s,command=fn,bg=bg,fg='#ffffff' if primary else INK,activebackground=hover,activeforeground='#ffffff' if primary else INK,relief='flat',bd=0,padx=7 if mini else 14,pady=4 if mini else 8,cursor='hand2',font=('Segoe UI',9,'bold'))
     b.bind('<Enter>',lambda e:b.config(bg=hover));b.bind('<Leave>',lambda e:b.config(bg=bg))
     return b
-def frame(p,bg=WHITE,**kw):return tk.Frame(p,bg=bg,**kw)
+def frame(p,bg=None,**kw):return tk.Frame(p,bg=bg or WHITE,**kw)
 def row(p):
     r=frame(p,p['bg']);r.pack(fill='x');return r
 def logo(p):
     c=tk.Canvas(p,width=44,height=42,bg=NAV,highlightthickness=0)
     for x,y in [(15,25),(29,13)]:
-        c.create_oval(x-10,y-10,x+10,y+10,outline='#54e2bd' if x==15 else WHITE,width=3)
+        c.create_oval(x-10,y-10,x+10,y+10,outline='#54e2bd' if x==15 else '#ffffff',width=3)
     c.create_line(12,28,32,10,fill='#54e2bd',width=3)
     return c
 
@@ -1191,6 +1209,7 @@ def set_icon(w):
 class App:
     def __init__(self,w):
         set_icon(w)
+        theme(w,(ROOT/'dark.flag').exists())
         self.w=w;self.busy=False;self.q=queue.Queue();self.rows=None;self.page=0
         self.last={};self.nextcheck=time.monotonic()+30
         self.monitor=tk.BooleanVar(value=(ROOT/'notify.json').read_bytes()==b'true' if (ROOT/'notify.json').exists() else True)
@@ -1200,16 +1219,18 @@ class App:
         w.geometry('1080x708');w.minsize(940,660)
         rail=frame(w,NAV,width=206);rail.pack(side='left',fill='y');rail.pack_propagate(False)
         brand=row(rail);brand.pack_configure(padx=13,pady=(20,22))
-        logo(brand).pack(side='left');text(brand,'RouterPair',15,WHITE,True).pack(side='left')
+        logo(brand).pack(side='left');text(brand,'RouterPair',15,"#ffffff",True).pack(side='left')
         text(rail,'УПРАВЛЕНИЕ',8,'#94aec1',True).pack(anchor='w',padx=24,pady=8)
         self.nav=[]
         labels=['Обзор','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал','Безопасность']
         self.nav=[None]*len(labels)
         for i in [0,4,5,6,1,7,8,10,9,2,3]:
             label=labels[i]
-            b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=5,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground=WHITE,cursor='hand2')
+            b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=5,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground="#ffffff",cursor='hand2')
             b.pack(fill='x',padx=12,pady=3);self.nav[i]=b
-        text(rail,'RouterPair   /   '+VERSION,9,'#a5bac8').pack(side='bottom',pady=24)
+        self.toggle=tk.Button(rail,text='Светлая тема' if DARK else 'Тёмная тема',command=self.switch_theme,
+            bg='#22485a',fg='#ffffff',relief='flat',cursor='hand2',font=('Segoe UI',10))
+        self.toggle.pack(side='bottom',fill='x',padx=12,pady=8)
         self.msg=text(w,'',10,MUTE,wraplength=730,justify='left',height=3);self.msg.pack(side='bottom',fill='x',padx=30,pady=6)
         self.body=frame(w,BG);self.body.pack(fill='both',expand=True,padx=28,pady=(20,0))
         w.protocol('WM_DELETE_WINDOW',self.close)
@@ -1254,7 +1275,19 @@ class App:
                 os.startfile(str(v));self.w.destroy();return
             except OSError:v='Обновление сохранено в '+str(v)
         if not ok and 'PAIR_ARMED' in v:v+=' • Дождись отката в течение 3 минут.'
-        self.msg.config(text=v,fg=TEAL if ok else '#ac3724')
+        self.msg.config(text=v,fg=TEAL if ok else ('#ff9988' if DARK else '#ac3724'))
+    def switch_theme(self):
+        if self.busy:return
+        if self.page==2 and not messagebox.askokcancel('Оформление','Перерисовать форму? Несохранённые поля будут сброшены.'):return
+        f=ROOT/'dark.flag'
+        if DARK:f.unlink(missing_ok=True)
+        else:atomic(f,b'1')
+        theme(self.w,not DARK)
+        self.toggle.configure(text='Светлая тема' if DARK else 'Тёмная тема')
+        self.body.configure(bg=BG)
+        self.msg.configure(bg=BG,fg=MUTE)
+        self.show(self.page)
+
     def show(self,i):
         if self.busy:return
         self.page=i
@@ -1317,7 +1350,7 @@ class App:
                 button(a,'?',lambda s=helptext,t=title:messagebox.showinfo(t,s),mini=True).pack(side='right',padx=(4,0))
                 var=tk.StringVar(value=cfg[i][k]);items[k]=var
                 if k in ('key','hosts'):button(a,'…',lambda z=var:self.pick(z),mini=True).pack(side='right')
-                tk.Entry(a,textvariable=var,width=12,bg=BG,fg=INK,relief='flat',font=('Segoe UI',10)).pack(side='left',fill='x',expand=True,ipady=5)
+                tk.Entry(a,textvariable=var,width=12,insertbackground=INK,bg=BG,fg=INK,relief='flat',font=('Segoe UI',10)).pack(side='left',fill='x',expand=True,ipady=5)
         bar=row(self.body);bar.pack_configure(pady=14)
         button(bar,'Netcraze Cloud  ?',lambda:messagebox.showinfo('Прошивка','Для сравнения прошивок открой «Боты и интеграции → MCP» в приложении Netcraze. Создай токен и сохрани только значение токена в переменной пользователя Windows NETCRAZE_ROUTER_MCP_TOKEN. Не публикуй её. Доступна программам твоего пользователя. Облако необязательно.')).pack(side='left')
         button(bar,'Импорт профиля',self.import_profile).pack(side='left',padx=6)
@@ -1452,7 +1485,7 @@ class App:
         opts={}
         for k,label in [('Desktop','Ярлык на рабочем столе'),('Programs','Ярлык в меню «Пуск»')]:
             opts[k]=tk.BooleanVar(value=old.get(k,True))
-            tk.Checkbutton(box,text=label,variable=opts[k],bg=WHITE,fg=INK,font=('Segoe UI',11)).pack(anchor='w')
+            tk.Checkbutton(box,text=label,variable=opts[k],selectcolor=BG,bg=WHITE,fg=INK,font=('Segoe UI',11)).pack(anchor='w')
         def finish(install):
             if install:
                 try:dst=install_local({k:v.get() for k,v in opts.items()})
@@ -1488,14 +1521,14 @@ class App:
         box=frame(self.body);box.pack(fill='both',expand=True,pady=10)
         style=ttk.Style(self.w);style.theme_use('clam')
         style.configure('Treeview',background=WHITE,foreground=INK,rowheight=32,borderwidth=0,font=('Segoe UI',10))
-        style.configure('Treeview.Heading',background='#dce8f0',foreground=INK,font=('Segoe UI',9,'bold'),padding=7)
-        style.map('Treeview',background=[('selected',TEAL)],foreground=[('selected',WHITE)])
+        style.configure('Treeview.Heading',background=PALE if DARK else '#dce8f0',foreground=INK,font=('Segoe UI',9,'bold'),padding=7)
+        style.map('Treeview',background=[('selected','#007969')],foreground=[('selected','#ffffff')])
         self.grid=ttk.Treeview(box,columns=list(range(len(labels))),show='headings',selectmode='browse',height=9)
         for j,(title,width) in enumerate(zip(labels,widths)):
             self.grid.heading(j,text=title,anchor='w');self.grid.column(j,width=width,minwidth=30,anchor='w')
         scroll=ttk.Scrollbar(box,orient='vertical',command=self.grid.yview);scroll.pack(side='right',fill='y')
         self.grid.configure(yscrollcommand=scroll.set);self.grid.pack(fill='both',expand=True)
-        self.grid.tag_configure('alt',background='#f4f8fa')
+        self.grid.tag_configure('alt',background=BG if DARK else '#f4f8fa')
     def populate(self,rows):
         self.grid.delete(*self.grid.get_children())
         for j,v in enumerate(rows):self.grid.insert('','end',iid=str(j),values=v,tags=('alt',) if j%2 else ())
@@ -1519,6 +1552,10 @@ class App:
             box=frame(self.mapbox)
             box.grid(row=0,column=i,sticky='nsew',padx=4)
             db=pm.read(ROOT,c)
+            total=sum(v['on'] for k,v in db.get('clients',{}).items() if k not in db.get('mesh_macs',[]))
+            title=frame(box,NAV);title.pack(fill='x')
+            text(title,c['model']+'   •   '+(pm.client_count(total) if db.get('stamp') else 'Нет снимка'),11,'#ffffff',True).pack(anchor='w',padx=10,pady=3)
+            text(title,c['host']+'   ·   '+pm.clock(db.get('stamp')),9,'#b4c7d9').pack(anchor='w',padx=10)
             canvas=tk.Canvas(box,bg=WHITE,highlightthickness=0,width=1,height=1,yscrollincrement=20)
             scroll=ttk.Scrollbar(box,command=canvas.yview)
             canvas.configure(yscrollcommand=scroll.set)
@@ -1527,11 +1564,19 @@ class App:
             canvas.bind('<Configure>',lambda e,d=db,r=c:self.draw_map(e.widget,d,r))
     def draw_map(self,cv,db,c):
         cv.delete('all')
+        cv.actions={}
+        if not getattr(cv,'bound',False):
+            def hit(e):
+                return next((cv.actions[t] for t in cv.gettags('current') if t in cv.actions),None)
+            cv.bind('<Button-1>',lambda e:hit(e) and hit(e)())
+            cv.bind('<Motion>',lambda e:cv.config(cursor='hand2' if hit(e) else ''))
+            cv.bound=True
         width=max(250,cv.winfo_width())
         y=8
         query=self.device_query.get().strip()
-        def card(title,details,tone=INK,fill='#f3f7fa',indent=0):
+        def card(title,details,tone=INK,fill=BG if DARK else '#f3f7fa',indent=0,action=None):
             nonlocal y
+            tag='card'+str(y)
             x=9+indent
             top=y
             if indent:
@@ -1539,47 +1584,91 @@ class App:
                 cv.create_oval(x-13,y+13,x-7,y+19,fill=TEAL,outline='')
             y+=5
             for k,line in enumerate([title]+details):
-                obj=cv.create_text(x+9,y,anchor='nw',width=width-x-26,text=line,
+                obj=cv.create_text(x+9,y,anchor='nw',tags=tag,width=width-x-26,text=line,
                     font=('Segoe UI',10 if not k else 9,'bold' if not k else 'normal'),
                     fill=tone if not k else ('#d4e9f4' if fill==NAV else MUTE))
                 y=cv.bbox(obj)[3]+2
             y+=4
-            bg=cv.create_rectangle(x,top,width-7,y,fill=fill,outline='')
+            bg=cv.create_rectangle(x,top,width-7,y,fill=fill,outline='',tags=tag)
             cv.tag_lower(bg)
+            if action:
+                cv.actions[tag]=action
             y+=5
         hosts=db.get('clients',{})
         mesh=db.get('mesh',[])
         macs=db.get('mesh_macs',[])
         groups={}
-        online=0
-        for mac,v in sorted(hosts.items(),key=lambda x:x[1]['name'].casefold()):
-            if mac in macs:continue
-            online+=int(v['on'])
-            if not pm.matches(query,v['name'],v['ip'],mac):continue
+        def address(v):
+            if v['ip'] not in ('—','0.0.0.0'):return v['ip']
+            last=v.get('last_ip')
+            return 'Ранее '+last if last and last not in ('—','0.0.0.0') else 'IP неизвестен'
+        for mac,v in sorted(hosts.items(),key=lambda x:pm.sort_key(x,self.order.get())):
+            if mac in macs or (self.weak.get() and (not v['on'] or v.get('rssi',0)>-70)):continue
+            if not pm.matches(query,v['name'],address(v),mac):continue
             parent=v.get('parent',-1) if v['on'] else -2
+            link=v.get('link','')
+            if parent==0:parent='2,4' if '2,4 ГГц' in link else '5' if '5 ГГц' in link else 0
             groups.setdefault(parent,[]).append((mac,v))
-        count=str(online)+' клиентов в сети' if db.get('stamp') else 'Нет снимка'
-        card(c['model']+'   •   '+count,[c['host']+'   ·   '+pm.clock(db.get('stamp'))],WHITE,NAV)
-        def clients(j):
-            for mac,v in groups.get(j,[]):
-                info=v.get('link','Нет данных о канале') if v['on'] else 'В сети ранее  ·  '+pm.clock(v['seen'])
-                card(v['name'],[v['ip']+'   ·   '+mac,info],INK if v['on'] else MUTE,indent=17)
+        def group(j,label,details=None):
+            rows=groups.get(j,[])
+            if not rows and not details:return
+            key=(c['model'],j)
+            closed=self.folded.get(key,j==-2) and not query and not self.weak.get()
+            def toggle():
+                self.folded[key]=not closed
+                self.draw_map(cv,db,c)
+            prefix=('＋  ' if closed else '−  ') if rows and not query and not self.weak.get() else ''
+            card(prefix+label+'   •   '+str(len(rows)),details or [],TEAL,PALE,action=toggle if prefix else None)
+            if closed:return
+            for mac,v in rows:
+                info=v.get('link','Нет данных о канале') if v['on'] else ('Последний опрос в сети  ·  '+time.strftime('%d.%m.%Y %H:%M',time.localtime(v['seen'])) if v['seen'] else 'Нет истории подключений')
+                r=v.get('rssi')
+                tone=INK if v['on'] else MUTE
+                if r is not None:tone=('#ff9c91' if DARK else '#ae392a') if r<=-70 else ('#ffc680' if DARK else '#915509') if r<-60 else TEAL
+                card(('●  ' if r is not None else '')+v['name'],[address(v)+'   ·   '+mac,info],tone,indent=17,
+                     action=lambda m=mac:self.device_detail(db,m))
         versions=db.get('mesh_versions',[])
         found=False
         for j,(model,ip,on,_) in enumerate(mesh):
             mac=macs[j] if j<len(macs) else ''
-            if not groups.get(j+1) and not pm.matches(query,model+' '+hosts.get(mac,{}).get('name',''),ip,mac):continue
+            if not groups.get(j+1) and (self.weak.get() or not pm.matches(query,model+' '+hosts.get(mac,{}).get('name',''),ip,mac)):continue
             found=True
             version,note=versions[j] if j<len(versions) else ('Обновите карту','')
-            card(model+('   •   в сети' if on else '   •   нет связи'),
-                 [ip+'   '+mac,'Прошивка  '+version+'  '+note],TEAL,PALE)
-            clients(j+1)
-        for key,label in [(0,'Wi-Fi роутера'),(-1,'Ethernet и прочие подключения'),(-2,'Не в сети')]:
-            if groups.get(key):
-                card(label+'   •   '+str(len(groups[key])),[],TEAL,PALE)
-                clients(key)
-        if query and not groups and not found:card('Нет совпадений',[])
+            group(j+1,model+('   •   в сети' if on else '   •   нет связи'),[ip+'   '+mac,'Прошивка  '+version+'  '+note])
+        for key,label in [('2,4','Wi-Fi 2,4 ГГц'),('5','Wi-Fi 5 ГГц'),(0,'Wi-Fi роутера'),(-1,'Ethernet и прочие подключения'),(-2,'Не в сети')]:
+            group(key,label)
+        if not groups and not found:card('Нет совпадений' if db.get('stamp') else 'Нет снимка',[])
         cv.configure(scrollregion=(0,0,width,max(y,cv.winfo_height())))
+    def device_detail(self,db,mac):
+        v=db['clients'][mac]
+        win=tk.Toplevel(self.w,bg=BG)
+        win.title('RouterPair · Устройство')
+        box=frame(win);box.pack(fill='both',expand=True,padx=16,pady=16)
+        def line(t,b=False):text(box,t,12 if b else 10,INK if b else MUTE,b,wraplength=485).pack(anchor='w',padx=12,pady=3)
+        line(v['name'],True)
+        line(mac+'   ·   '+v.get('link','Нет активного соединения'))
+        if 'rxbytes' in v and 'txbytes' in v:
+            line('Счётчики роутера, МиБ   RX %.2f   TX %.2f'%(v['rxbytes']/1048576,v['txbytes']/1048576))
+        data=db.get('signals',{}).get(mac,[])
+        if data:
+            line('Сигнал Wi-Fi, дБм   ·   '+str(len(data))+' замеров',True)
+            graph=tk.Canvas(box,width=490,height=160,bg=WHITE,highlightthickness=0);graph.pack()
+            start,end=data[0][0],data[-1][0]
+            for level in (-40,-55,-70,-85):
+                y=15+(-level-40)*2
+                graph.create_text(23,y,text=str(level),fill=MUTE)
+                graph.create_line(42,y,475,y,fill=BG)
+            prev=None
+            for t,r in data:
+                x=45+425*(t-start)/max(1,end-start);y=max(4,min(128,15+(-r-40)*2))
+                if prev and t-prev[2]<=1800:graph.create_line(*prev[:2],x,y,fill=TEAL,width=2)
+                graph.create_oval(x-2,y-2,x+2,y+2,fill=TEAL,outline='')
+                prev=x,y,t
+            for x,t in [(78,start),(415,end)]:graph.create_text(x,143,text=pm.clock(t),fill=MUTE)
+        line('История подключений',True)
+        events=[e for e in db.get('events',[]) if e[-1]==mac]
+        if not events:line('Изменений пока не зафиксировано')
+        for e in events[:8]:line(pm.clock(e[0])+'   ·   '+e[1]+'   '+e[3])
     def client_history(self):
         if self.busy:return
         for c in self.body.winfo_children():c.destroy()
@@ -1599,7 +1688,7 @@ class App:
         metric.current(0);metric.pack(side='left',padx=10)
         period=ttk.Combobox(bar,state='readonly',width=12,values=['24 часа','7 дней','30 дней'])
         period.current(0);period.pack(side='left')
-        legend=row(self.body);colors=[TEAL,'#ab5414']
+        legend=row(self.body);colors=[TEAL,('#ffc680' if DARK else '#ab5414')]
         series=[pm.read(ROOT,c).get('samples',[]) for c in cfg]
         labels=[]
         for c,color in zip(cfg,colors):
@@ -1622,6 +1711,17 @@ class App:
             button(bar,'История устройств',self.client_history).pack(side='left',padx=8)
             text(bar,'Имя, IP или MAC',9,MUTE).pack(side='left',padx=4)
             self.device_query=tk.StringVar()
+            self.folded=getattr(self,'folded',{})
+            self.order=tk.StringVar(value='Имя')
+            self.weak=tk.BooleanVar()
+            opts=row(self.body)
+            text(opts,'Сортировка',9,MUTE).pack(side='left')
+            sort=ttk.Combobox(opts,state='readonly',textvariable=self.order,values=['Имя','IP','Сигнал'],width=10)
+            sort.pack(side='left',padx=8)
+            sort.bind('<<ComboboxSelected>>',lambda e:self.network_map())
+            tk.Checkbutton(opts,text='Только слабый сигнал (≤ −70 дБм)',variable=self.weak,command=self.network_map,
+                           bg=BG,fg=INK,selectcolor=WHITE,activebackground=BG,activeforeground=INK).pack(side='left')
+            text(opts,'Нажми на устройство для подробностей',9,MUTE).pack(side='right')
             search=ttk.Entry(bar,textvariable=self.device_query,width=17)
             search.pack(side='left',expand=True,fill='x',padx=4)
             button(bar,'×',lambda:self.device_query.set(''),mini=True).pack(side='left')
