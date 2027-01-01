@@ -6,6 +6,21 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_roster(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'cfg',[dict(model='X',host='a'),dict(model='X',host='b')]):
+            self.assertEqual(len(rp.roster(0,[dict(name='A')])),1)
+            self.assertEqual(len(rp.roster(0,[dict(name='A',alive=False)])),1)
+            self.assertEqual(len(rp.roster(0,[dict(name='B')])),3)
+            self.assertEqual(rp.roster(1),[])
+            for value in [[],[dict(name='https://invalid')]]:
+                with self.assertRaises(rp.Stop):rp.roster(0,value)
+            self.assertEqual(len(rp.roster(0)),3)
+    def test_reserve(self):
+        ps={'ABVPN PRO Резервирование':dict(type='Fallback',all=list('abc'))}
+        for n in range(4):
+            items=[dict(name=k,alive=i<n) for i,k in enumerate('abc')]
+            self.assertEqual(bool(rp.reserve_info(ps,items)[2]),n<3)
+        self.assertTrue(rp.reserve_info(ps,[])[2])
     def test_domain_rules(self):
         source=b'rules:\r\n'+b'  - AND,((SRC-IP-CIDR,192.0.2.1/32),(SRC-PORT,1234)),DIRECT\r\n'*2+b'  - MATCH,PROXY\r\n'
         y=rp.domain_rule(source,'Example.org','DIRECT')
