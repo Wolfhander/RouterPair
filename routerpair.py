@@ -5,7 +5,8 @@ from urllib.parse import quote
 from shlex import quote as sq
 
 import ipaddress, urllib.parse
-VERSION="3.8.0"
+import pair_monitor as pm
+VERSION="3.9.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -266,8 +267,11 @@ class Direct(urllib.request.HTTPRedirectHandler):
 def firmware(session=False):
     out=['нет данных']*2
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,'Environment') as k:
-            token=winreg.QueryValueEx(k,'NETCRAZE_ROUTER_MCP_TOKEN')[0]
+        vault=ROOT/'cloud.dpapi'
+        if vault.exists():token=pm.protect(vault.read_bytes(),True).decode()
+        else:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,'Environment') as k:
+                token=winreg.QueryValueEx(k,'NETCRAZE_ROUTER_MCP_TOKEN')[0]
         headers={'Authorization':'Bearer '+token,'Accept':'application/json, text/event-stream','Content-Type':'application/json'}
         def rpc(method,args,i):
             q=dict(jsonrpc='2.0',method=method,params=args)
@@ -998,6 +1002,37 @@ def security_pair(call=None,devices=None):
             result.append((name,'Netcraze Cloud','Нет данных','Проверь подключение'))
     return dict(rows=result,security_alerts=alerts,note=('Нет полных данных • '+', '.join(missing)) if missing else 'Проверено '+time.strftime('%H:%M')+' • Показаны настройки, доступность из интернета не проверялась')
 
+def network_poll():
+    try:
+        call,devices=firmware(True)
+        alerts,errors=pm.collect(ROOT,cfg,atomic,call,devices)
+    except Exception:alerts,errors=[],['Netcraze Cloud']
+    return dict(rows=[],network=True,client_alerts=alerts,note='Показан последний снимок • нет данных '+', '.join(errors) if errors else 'Карта обновлена. Время в истории соответствует опросам на этом ПК.')
+
+def version_report():
+    data=check_versions()
+    rows=[]
+    try:call,devices=firmware(True)
+    except Exception:devices=[]
+    for i,c in enumerate(cfg):
+        name=c['model']
+        try:
+            dev,=[x for x in devices if x.get('hw_id')==name]
+            title=call('get_device',{'cid':dev['cid']},90+i).get('update_title') or 'Нет объявления в облаке'
+        except Exception:title='Облако недоступно'
+        rows.append((name,'Прошивка',data[i][0],title))
+        for key,j in [('XKeen',4),('XKeen UI',1),('Mihomo',2)]:rows.append((name,key,data[i][j],''))
+        try:
+            raw=ssh(module(i),'opkg list-upgradable',timeout=18).decode().splitlines()
+            packages=[x for x in raw if re.fullmatch(r'[a-zA-Z0-9._+:-]+ - [^ ]+ - [^ ]+',x)]
+            check(len(raw)==len(packages),'Ошибка opkg')
+            rows.append((name,'Entware',str(len(packages))+' обновлений','По локальному индексу'))
+            for x in packages:
+                pkg,a,b=x.split(' - ')
+                rows.append((name,pkg,a,b))
+        except Exception:rows.append((name,'Entware','Нет данных','Проверь SSH и opkg'))
+    return dict(rows=rows,note='Сведения облака и индексы Entware могут устареть. Установка не запускалась.')
+
 def diagnose():
     with ThreadPoolExecutor(2) as pool:
         checks=list(pool.map(report,[0,1]))
@@ -1024,7 +1059,8 @@ def diagnose():
             warnings.append('Автокопия не подтверждена')
             rows.append((name,'Автокопия','Нет копии за этот опрос','Проверь SSH и журнал'))
     sec=security_pair(call if devices else None,devices)
-    return dict(checks=checks,security_alerts=sec['security_alerts'],security_note=sec['note'])
+    alerts,errors=pm.collect(ROOT,cfg,atomic,call if devices else None,devices,checks)
+    return dict(checks=checks,security_alerts=sec['security_alerts'],security_note=sec['note'],client_alerts=alerts,network_errors=errors)
 
 
 INSTALL=ROOT/'installation.json'
@@ -1219,6 +1255,10 @@ class App:
         head=row(self.body)
         text(head,['Мои роутеры','Синхронизация','Подключения','Обновления','Мониторинг','Прокси','Устройства','Резервные копии','Диагностика','Журнал','Безопасность'][i],21,INK,True).pack(side='left')
         if i==0:button(head,'Обновить данные',lambda:self.go(check_versions),True).pack(side='right')
+        if i==2:
+            button(head,'Экспорт',self.export_profile).pack(side='right')
+            button(head,'Токен Windows',self.cloud_token).pack(side='right',padx=6)
+        if i==3:button(head,'Сводка версий',self.version_page,True).pack(side='right')
         if i==1:button(head,'Правило домена',self.rule_dialog,True).pack(side='right')
         if i==5:button(head,'История за 30 дней',self.stats_page).pack(side='right')
         if i==7:button(head,'Восстановление USB',self.recovery_dialog).pack(side='right')
@@ -1272,6 +1312,30 @@ class App:
         button(bar,'Netcraze Cloud  ?',lambda:messagebox.showinfo('Прошивка','Для сравнения прошивок открой «Боты и интеграции → MCP» в приложении Netcraze. Создай токен и сохрани только значение токена в переменной пользователя Windows NETCRAZE_ROUTER_MCP_TOKEN. Не публикуй её. Доступна программам твоего пользователя. Облако необязательно.')).pack(side='left')
         button(bar,'Импорт профиля',self.import_profile).pack(side='left',padx=6)
         button(bar,'Сохранить и проверить',self.save_settings,True).pack(side='right')
+    def export_profile(self):
+        try:
+            values=pm.portable([{k:v.get().strip() for k,v in d.items()} for d in self.inputs])
+            name=filedialog.asksaveasfilename(title='Без токенов, ключей и путей SSH',initialfile='RouterPair-profile.json',defaultextension='.json',filetypes=[('JSON','*.json')])
+            if not name:return
+            check(Path(name).resolve()!=PROFILE.resolve(),'Выбери другое имя')
+            atomic(Path(name),json.dumps(values,ensure_ascii=False,indent=2).encode())
+            self.msg.config(text='Сохранены адреса и модели. На новом ПК заново выбери ключи SSH, Known hosts и токен. Адреса панелей сохранены без путей.')
+        except Exception:messagebox.showerror('Экспорт','Проверь поля и выбери отдельный файл для экспорта.')
+    def cloud_token(self):
+        from tkinter import simpledialog
+        f=ROOT/'cloud.dpapi'
+        raw=simpledialog.askstring('Облачный токен','Введи токен Netcraze без URL. Он будет зашифрован через Windows DPAPI для текущего пользователя. Переменная Windows останется без изменений. Пустое поле возвращает режим переменной.',show='*',parent=self.w)
+        if raw is None:return
+        try:
+            if not raw:
+                if f.exists() and messagebox.askyesno('Облачный токен','Удалить локальную зашифрованную копию и использовать переменную Windows?',default='no'):f.unlink()
+                return
+            check(re.fullmatch(r'[A-Za-z0-9._~-]{12,1024}',raw),'Формат токена')
+            blob=pm.protect(raw.encode())
+            check(pm.protect(blob,True)==raw.encode(),'Проверка DPAPI')
+            atomic(f,blob)
+            self.msg.config(text='Локальная копия защищена Windows. Новое подключение проверяется при следующем опросе.')
+        except Exception:messagebox.showerror('Токен','Не сохранён. Проверь формат токена и доступ к профилю Windows.')
     def import_profile(self):
         name=filedialog.askopenfilename(title='Собственный файл devices.json',filetypes=[('Профиль RouterPair','*.json')])
         if not name:return
@@ -1280,7 +1344,7 @@ class App:
             check(isinstance(data,list) and len(data)==2,'Нужно два устройства')
             for idx,items in enumerate(self.inputs):
                 for k,v in items.items():v.set(data[idx][k])
-            self.msg.config(text='Проверь адреса и пути к ключам до сохранения. Используй только свой профиль.')
+            self.msg.config(text='Проверь адреса и выбери файлы .pub и Known hosts для обоих роутеров. Используй только свой профиль.')
         except Exception:messagebox.showerror('Импорт','Не удалось прочитать профиль')
     def pick(self,v):
         name=filedialog.askopenfilename(initialdir=D)
@@ -1429,10 +1493,83 @@ class App:
         self.which=ttk.Combobox(bar,state='readonly',width=19,values=['Основной','Ведомый'])
         self.which.current(0);self.which.pack(side='left',ipady=4,padx=(0,8))
         self.which.bind('<<ComboboxSelected>>',lambda e:refresh())
+    def version_page(self):
+        if self.busy:return
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Обновления',lambda:self.show(3)).pack(side='left')
+        text(bar,'Версии и кандидаты на обновление',13,INK,True).pack(side='left',padx=12)
+        self.comparison()
+        self.go(version_report)
+    def network_map(self):
+        for c in self.mapbox.winfo_children():c.destroy()
+        for i,c in enumerate(cfg):
+            db=pm.read(ROOT,c)
+            hosts=db.get('clients',{})
+            count=sum(v['on'] for v in hosts.values())
+            box=frame(self.mapbox)
+            box.pack(side='left',fill='both',expand=True,padx=4)
+            text(box,c['model']+'   •   '+str(count)+' в сети',12,TEAL,True).pack(anchor='w',padx=10,pady=5)
+            text(box,'Опрос '+pm.clock(db.get('stamp')),9,MUTE).pack(anchor='w',padx=10)
+            tree=ttk.Treeview(box,show='tree',height=10,selectmode='browse')
+            scroll=ttk.Scrollbar(box,command=tree.yview)
+            tree.configure(yscrollcommand=scroll.set)
+            scroll.pack(side='right',fill='y');tree.pack(fill='both',expand=True)
+            root=tree.insert('','end',text=c['model']+'   '+c['host'],open=True)
+            for model,ip,online,stations in db.get('mesh',[]):
+                tree.insert(root,'end',text=f'{model}   {ip}   '+('в сети' if online else 'нет связи'))
+            for active in (True,False):
+                group=tree.insert(root,'end',text=('Клиенты сети' if active else 'Не в сети')+'  •  '+str(count if active else len(hosts)-count),open=active)
+                for mac,v in sorted(hosts.items(),key=lambda x:x[1]['name'].lower()):
+                    if v['on']!=active:continue
+                    child=tree.insert(group,'end',text=v['name']+'   '+v['ip'])
+                    tree.insert(child,'end',text=mac+'   •   '+pm.clock(v['seen']))
+    def client_history(self):
+        if self.busy:return
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Карта',lambda:self.show(6)).pack(side='left')
+        text(bar,'История устройств   •   время обнаружения',12,INK,True).pack(side='left',padx=10)
+        self.table(['Дата','Роутер','Событие','Имя','IP','MAC'],[122,85,110,155,105,144])
+        rows=[(ts,c['model'],event,name,ip,mac) for c in cfg for ts,event,name,ip,mac in pm.read(ROOT,c).get('events',[])]
+        self.populate([(pm.clock(t),*rest) for t,*rest in sorted(rows,reverse=True)])
+        self.msg.config(text='Первый снимок — исходный список. Изменения между опросами могут быть пропущены. Новый MAC может принадлежать знакомому устройству.')
+    def graphs(self):
+        if self.busy:return
+        for c in self.body.winfo_children():c.destroy()
+        bar=row(self.body)
+        button(bar,'← Мониторинг',lambda:self.show(4)).pack(side='left')
+        metric=ttk.Combobox(bar,state='readonly',width=26,values=['Процессор, %','Память, %','Приём WAN, Мбит/с','Передача WAN, Мбит/с','Задержка PROXY, мс'])
+        metric.current(0);metric.pack(side='left',padx=10)
+        period=ttk.Combobox(bar,state='readonly',width=12,values=['24 часа','7 дней','30 дней'])
+        period.current(0);period.pack(side='left')
+        legend=row(self.body);colors=[TEAL,'#ab5414']
+        series=[pm.read(ROOT,c).get('samples',[]) for c in cfg]
+        labels=[]
+        for c,color in zip(cfg,colors):
+            item=text(legend,c['model'],11,color,True);item.pack(side='left',padx=15,pady=12);labels.append(item)
+        chart=tk.Canvas(self.body,bg=WHITE,highlightthickness=0)
+        chart.pack(fill='both',expand=True)
+        def draw(event=None):
+            idx=metric.current()+1;days=(1,7,30)[period.current()]
+            for c,label,data in zip(cfg,labels,series):
+                last=next((v for v in reversed(data) if v[idx] is not None and v[0]>=time.time()-days*86400),None)
+                label.config(text=c['model']+'  •  '+(str(last[idx])+'   '+pm.clock(last[0]) if last else 'нет замеров'))
+            pm.graph(chart,series,idx,days,colors)
+        for combo in (metric,period):combo.bind('<<ComboboxSelected>>',draw)
+        chart.bind('<Configure>',draw)
+        self.msg.config(text='Локальные данные за период. WAN — средняя скорость между опросами. Задержка измеряется при диагностике. Открой график повторно для обновления.')
     def cloud_page(self,i):
-        button(row(self.body),'Получить данные',lambda:self.go(lambda:dict(rows=cloud_view(i))),True).pack(side='left')
-        if i==4:self.comparison()
-        else:self.table(['Роутер','Клиент','MAC','Состояние'],[110,210,210,170])
+        bar=row(self.body)
+        if i==6:
+            button(bar,'Обновить карту',lambda:self.go(network_poll),True).pack(side='left')
+            button(bar,'История устройств',self.client_history).pack(side='left',padx=8)
+            self.mapbox=frame(self.body,BG);self.mapbox.pack(fill='both',expand=True,pady=10)
+            self.network_map();self.go(network_poll)
+            return
+        button(bar,'Получить данные',lambda:self.go(lambda:dict(rows=cloud_view(i))),True).pack(side='left')
+        button(bar,'Графики',self.graphs).pack(side='left',padx=8)
+        self.comparison()
         self.go(lambda:dict(rows=cloud_view(i)))
     def proxy_page(self):
         bar=row(self.body)
@@ -1521,6 +1658,13 @@ class App:
     def load_log(self):
         self.populate([(s[:19],s[21:]) for s in reversed(EVENTS.read_text('utf8').splitlines())] if EVENTS.exists() else [])
     def handle_result(self,v):
+        new=v.get('client_alerts',[])
+        for device in new:record('Новый MAC • '+device)
+        if new and self.monitor.get():
+            messagebox.showinfo('Новые MAC-адреса','Проверь устройства. Телефон может менять MAC.\n'+'\n'.join(new[:10]))
+        if v.get('network'):
+            self.network_map()
+            return v['note']
         alerts=v.get('security_alerts',[])
         if alerts and self.monitor.get():
             self.w.bell()
@@ -1547,12 +1691,14 @@ class App:
             if self.monitor.get() and notices:
                 self.w.bell();messagebox.showwarning('RouterPair', '\n'.join(notices))
             if v.get('security_note','').startswith('Нет полных'):return 'Безопасность • '+v['security_note']
+            if v.get('network_errors'):return 'Карта и графики • неполные данные • '+', '.join(v['network_errors'])
+            if self.page==6 and self.mapbox.winfo_exists():self.network_map()
             return 'Диагностика • '+time.strftime('%H:%M')+' · предупреждений '+str(sum(len(x[1]) for x in v['checks']))
         if 'groups' in v:
             self.group.configure(values=v['groups']);self.group.set(v['group'])
             self.bound=(self.which.current(),v['group']);self.manual=v['manual']
             self.targets=[r[1] for r in v['rows']]
-        if self.page in (4,10) and not getattr(self,'access_history',False):self.display_pair(v['rows'])
+        if self.page in (3,4,10) and not getattr(self,'access_history',False):self.display_pair(v['rows'])
         else:self.populate(v['rows'])
         return v.get('note','Строк получено • '+str(len(v['rows'])))
 
@@ -1569,6 +1715,7 @@ if __name__=='__main__':
         app.go=lambda fn:None
         for page in range(11):app.show(page);root.update_idletasks()
         app.security_history();root.update_idletasks()
+        app.show(6);app.client_history();app.show(4);app.graphs();app.show(3);app.version_page();root.update_idletasks()
         app.show(5);app.roster_page();app.show(5);app.stats_page();root.update_idletasks()
         root.destroy()
     else:
