@@ -6,6 +6,23 @@ from pathlib import Path
 import routerpair as rp
 
 class Checks(unittest.TestCase):
+    def test_incidents(self):
+        with tempfile.TemporaryDirectory() as d,patch.object(rp,'ROOT',Path(d)),patch.object(rp,'cfg',[dict(model='X',host='a'),dict(model='Y',host='b')]):
+            first={'WAN IPv4':'192.0.2.1','WireGuard':'В сети','ABVPN':['A','B'],'Запасные':2}
+            self.assertFalse(rp.incident_update(0,first))
+            self.assertFalse(rp.incident_update(0,{'WAN IPv4':'0.0.0.0','WireGuard':'Нет данных','ABVPN':['B','A']}))
+            changed={'WAN IPv4':'192.0.2.2','WireGuard':'Нет связи','ABVPN':['A','C'],'Запасные':1}
+            self.assertEqual(len(rp.incident_update(0,changed)),5)
+            self.assertFalse(rp.incident_update(0,changed))
+            rp.incident_poll({},['Y • test'])
+            rows=rp.incident_rows()
+            self.assertEqual(len(rows),6)
+            self.assertEqual(rows[0][2:4],('Y','Новый MAC'))
+            self.assertEqual(sum(r[-1] for r in rp.incident_rows([rows[0][0]])),1)
+            self.assertEqual(len(rp.incident_update(0,{'WireGuard':'В сети'})),1)
+            with patch.object(rp.time,'time',return_value=rp.time.time()+91*86400):
+                self.assertEqual(rp.incident_rows(),[])
+
     def test_reserve_transitions(self):
         name='ABVPN PRO Резервирование'
         ps={'PROXY':{'now':name},name:{'type':'Fallback','now':'A','all':['A','B']}}
