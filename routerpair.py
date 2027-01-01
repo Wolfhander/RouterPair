@@ -6,7 +6,7 @@ from shlex import quote as sq
 
 import ipaddress, urllib.parse
 import pair_monitor as pm
-VERSION="3.11.1"
+VERSION="3.12.0"
 REPO="Wolfhander/RouterPair"
 ROOT=Path(os.environ["LOCALAPPDATA"])/"RouterPair"
 ROOT.mkdir(exist_ok=True)
@@ -787,9 +787,31 @@ def reserve_info(ps,items):
     warning=['Нет рабочих узлов ABVPN PRO','Нет запасных узлов ABVPN PRO','Остался один запасной узел ABVPN PRO'][count] if count<3 else ''
     return f'{count} из {len(names)}',f'Запасных • {spares}',warning
 
-def collect(i,m):
+def subscription_audit(raw,updated):
+    now=int(raw[4])
+    ends=[(int(t),code) for line in raw[6:] for t,code in re.findall(r'^(\d+) END (\d+)$',line.strip())]
+    stamp,code=ends[-1] if ends else (0,None)
+    if not stamp:job='Нет записи END'
+    elif code!='0':job='Ошибка '+code
+    elif now-stamp>13*3600:job='Старше 13 ч'
+    else:job='END 0'
+    try:
+        dt=datetime.datetime.fromisoformat(updated.replace('Z','+00:00'))
+        if dt.tzinfo is None:raise ValueError()
+        read=dt.timestamp()
+        label=dt.astimezone().strftime('%d.%m %H:%M:%S')
+    except (AttributeError,ValueError,TypeError,OverflowError):
+        return job,'Нет времени','Чтение не подтверждено'
+    if read>now+90:state='Проверить часы'
+    elif read<max(int(raw[5]) if raw[5].isdigit() else 0,stamp if code=='0' else 0)-5:state='Чтение до обновления'
+    elif now-read>13*3600:state='Старше 13 ч'
+    else:state='Время согласуется'
+    return job,label,state
+
+def collect(i,m,audit=None):
     data=m['api']('/providers/proxies/ABVPN-source')
     check(data.get('proxies'),'Нет узлов ABVPN')
+    if audit is not None:audit['read']=data.get('updatedAt')
     observations(i,data['proxies'])
     roster(i,data['proxies'])
     return data['proxies']
@@ -855,11 +877,27 @@ ip addr show 2>/dev/null | awk '/^[0-9]+:/{wg=($2 ~ /^(nwg|wg)[0-9]+:/)} wg && $
         rows.append((name,'Entware','Нет данных','Проверь VPN и ключи'))
         return rows,warnings,chain
     items=None
-    try:items=collect(i,m)
+    audit={}
+    try:items=collect(i,m,audit)
     except Exception:warnings.append('Не удалось записать историю ABVPN')
+    if audit:
+        job,label,state=subscription_audit(raw,audit['read'])
+        rows.append((name,'Итог запуска',job,'Журнал ABVPN'))
+        rows.append((name,'Чтение Mihomo',label,state))
+        if job=='Старше 13 ч':warnings.append('Нет свежего запуска ABVPN')
+        if state!='Время согласуется':warnings.append('ABVPN • '+state)
+    if items:
+        lte=sum('LTE' in p['name'].upper() for p in items)
+        rows.append((name,'Состав ABVPN',str(len(items))+' узлов','LTE • '+str(lte)))
+        if lte:warnings.append('В подписке обнаружены узлы LTE')
     try:
         ps=proxies(m);chain=route_chain(ps)
         if items and 'ABVPN PRO Резервирование' in ps:
+            group=ps['ABVPN PRO Резервирование']
+            pool=group.get('all') or []
+            blocked=sum(bool(re.search(r'Россия|Великобритания|Russia|United Kingdom|Britain|🇷🇺|🇬🇧|\b(?:RU|GB|UK)\b',n,re.I)) for n in pool)
+            rows.append((name,'Фильтр резерва',('Проверить' if blocked else 'Соблюдён') if pool else 'Нет данных','Россия и Британия • '+str(blocked)))
+            if blocked:warnings.append('В резерве есть исключённые страны')
             value,detail,warning=reserve_info(ps,items)
             rows.append((name,'Доступно ABVPN PRO',value,detail))
             if warning:warnings.append(warning)
@@ -1228,9 +1266,9 @@ class App:
             label=labels[i]
             b=tk.Button(rail,text=label,command=lambda j=i:self.show(j),anchor='w',padx=16,pady=5,bd=0,relief='flat',font=('Segoe UI',11,'bold'),activebackground='#23445b',activeforeground="#ffffff",cursor='hand2')
             b.pack(fill='x',padx=12,pady=3);self.nav[i]=b
-        self.toggle=tk.Button(rail,text='Светлая тема' if DARK else 'Тёмная тема',command=self.switch_theme,
+        self.theme_button=tk.Button(rail,text='Светлая тема' if DARK else 'Тёмная тема',command=self.switch_theme,
             bg='#22485a',fg='#ffffff',relief='flat',cursor='hand2',font=('Segoe UI',10))
-        self.toggle.pack(side='bottom',fill='x',padx=12,pady=8)
+        self.theme_button.pack(side='bottom',fill='x',padx=12,pady=8)
         self.msg=text(w,'',10,MUTE,wraplength=730,justify='left',height=3);self.msg.pack(side='bottom',fill='x',padx=30,pady=6)
         self.body=frame(w,BG);self.body.pack(fill='both',expand=True,padx=28,pady=(20,0))
         w.protocol('WM_DELETE_WINDOW',self.close)
@@ -1283,7 +1321,7 @@ class App:
         if DARK:f.unlink(missing_ok=True)
         else:atomic(f,b'1')
         theme(self.w,not DARK)
-        self.toggle.configure(text='Светлая тема' if DARK else 'Тёмная тема')
+        self.theme_button.configure(text='Светлая тема' if DARK else 'Тёмная тема')
         self.body.configure(bg=BG)
         self.msg.configure(bg=BG,fg=MUTE)
         self.show(self.page)
