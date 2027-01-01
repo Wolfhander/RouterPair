@@ -156,6 +156,12 @@ def topology(db,call,d,mesh,base):
     db['signals']={k:[x for x in a if x[0]>=stamp-30*86400][-3000:] for k,a in history.items() if a and a[-1][0]>=stamp-30*86400}
     return errors
 
+def paired_signal(db,left,right,hours,now):
+    history=db.get('signals',{})
+    a,b=(dict(history.get(mac,[])) for mac in (left,right))
+    return [(t,a[t],b[t]) for t in sorted(a.keys() & b.keys())
+            if now-hours*3600<=t<=now and -130<a[t]<0 and -130<b[t]<0]
+
 def client_count(n):
     word='клиентов' if 11<=n%100<=14 else {1:'клиент',2:'клиента',3:'клиента',4:'клиента'}.get(n%10,'клиентов')
     return f'{n} {word} в сети'
